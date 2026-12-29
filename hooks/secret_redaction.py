@@ -177,21 +177,26 @@ def _value_end(text: str, start: int, opening: str) -> int:
     tells a closing quote from an escaped one and from the end of an outer string.
     """
     depth, quote = len(opening) - 1, opening[-1]
-    limit = min(len(text), start + _MAX_QUOTED)
+    limit = start + _MAX_QUOTED
+    line_end = None
     for run in _QUOTE_RUN.finditer(text, start, limit):
         if run.group(2) is None:
             # A line break inside the outer string, or a real one.
             if run.group(3) is None or len(run.group(3)) * 2 == depth + 1:
-                return run.start()
+                line_end = run.start() if line_end is None else line_end
         elif run.group(2) == quote:
             extra = len(run.group(1)) - depth
             if extra < 0:
-                return run.start()
+                return run.start() if line_end is None else line_end
             if extra % (2 * (depth + 1)) == 0:
                 return run.start() + extra
         elif quote == "'" and _STRING_END.match(text, run.end()):
             return run.start()
-    return limit
+    if line_end is not None:
+        return line_end
+    # A value longer than the limit goes on to the end of its last word.
+    rest = _BARE_VALUE.match(text, limit)
+    return rest.end() if rest else min(len(text), limit)
 
 
 def _closes_a_string(text: str, match: "re.Match[str]") -> bool:
@@ -233,8 +238,8 @@ def _redact_assignments(text: str, hits: Counter) -> str:
         # The search goes on inside the value, which can contain another assignment.
         resume = match.end("sep")
         start, opening = match.end(), match.group("q")
-        if opening:
-            end = start if _closes_a_string(text, match) else _value_end(text, start, opening)
+        if opening and not _closes_a_string(text, match):
+            end = _value_end(text, start, opening)
         else:
             # Two bare values that overlap have the same end, so the text is read once.
             if start >= bare_end:
