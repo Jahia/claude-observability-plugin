@@ -187,6 +187,11 @@ def test_a_credential_word_inside_a_longer_name_is_redacted(name: str) -> None:
     assert_clean(sr.redact_text(f"{name}={secret}")[0], secret)
 
 
+@pytest.mark.parametrize("value", [j("summer2024", "Password"), j("jahia2024", "Pass"), j("summer", "Password"), j("a.b2024", "Pass")])
+def test_a_password_that_ends_with_a_credential_word_is_redacted(value: str) -> None:
+    assert_clean(sr.redact_text(f"DB_PASSWORD={value}")[0], value)
+
+
 @pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize("text", ['{{"password": "{}"}}', 'DB_PASSWORD="{}"', '{{"token": "{}"}}'])
 def test_an_assignment_in_nested_json_is_redacted(text: str, depth: int) -> None:

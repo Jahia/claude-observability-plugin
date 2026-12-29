@@ -69,9 +69,12 @@ _PLACEHOLDER_VALUE = re.compile(
 
 # Values that are code, not secrets: an identifier or attribute path that itself
 # names a credential, as in `secret_key=secret_key` or `api_key=settings.API_KEY`.
-# Matched whole, case-insensitively, on an unquoted value of an assignment.
+# Matched whole, case-insensitively, on an unquoted value of an assignment. A
+# camelCase name needs a path before it, as in `config.dbPassword`, because a
+# password can read `summerPassword`.
 _REFERENCE_VALUE = re.compile(
-    r"(?:[a-z_][a-z0-9_]*\.)*_*(?:[a-z]+_+)*(?-i:[a-z][a-z0-9]*(?=[A-Z]))?(?:" + _SECRET_KEY_NAMES + r")(?:_+[a-z]+)*",
+    r"(?:[a-z_][a-z0-9_]*\.)*_*(?:[a-z]+_+)*(?:" + _SECRET_KEY_NAMES + r")(?:_+[a-z]+)*"
+    r"|(?:[a-z_][a-z0-9_]*\.)+(?-i:[a-z][a-zA-Z]*(?=[A-Z]))(?:" + _LONG_KEY_NAMES + r")",
     re.IGNORECASE,
 )
 
