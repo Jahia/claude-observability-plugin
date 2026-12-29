@@ -60,10 +60,13 @@ def test_each_token_format_is_redacted(rule: str, secret: str) -> None:
     assert redacted.startswith("output: ") and redacted.endswith(" done")
 
 
-@pytest.mark.parametrize("before", ["\n", "\t", "\x1b[32m"])
+@pytest.mark.parametrize("ensure_ascii", [True, False])
+@pytest.mark.parametrize("before", ["\n", "\t", "\x1b[32m", "\x1b[01;31m\x1b[K", "\x07", "\u2192", "\u00e9"])
 @pytest.mark.parametrize("rule,secret", sorted(FAKES.items()))
-def test_a_token_after_an_escape_is_redacted_in_a_json_attribute(rule: str, secret: str, before: str) -> None:
-    attribute = json.dumps([{"output": f"result{before}{secret}"}])
+def test_a_token_after_an_escape_is_redacted_in_a_json_attribute(
+    rule: str, secret: str, before: str, ensure_ascii: bool,
+) -> None:
+    attribute = json.dumps([{"output": f"result{before}{secret}"}], ensure_ascii=ensure_ascii)
     redacted, hits = sr.redact_attribute_value(attribute)
     assert_clean(redacted, secret)
     assert hits[rule] == 1
@@ -152,6 +155,13 @@ def test_netsuite_tba_secret_near_its_label() -> None:
     redacted, hits = sr.redact_text(f"NETSUITE_TOKEN_SECRET={HEX64}")
     assert_clean(redacted, HEX64)
     assert sum(hits.values()) == 1
+
+
+def test_a_prefixed_variable_name_is_a_credential_assignment() -> None:
+    value = j("q7Zr", "T9wXp2Lm")
+    redacted, hits = sr.redact_text(f"export DB_PASSWORD={value}")
+    assert_clean(redacted, value)
+    assert hits["credential_assignment"] == 1
 
 
 def test_bare_hex_without_a_credential_label_is_kept() -> None:
