@@ -33,7 +33,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 REDACTION_MARKER = "[REDACTED:{rule}]"
 FAILURE_MARKER = "[REDACTED:redaction_error]"
@@ -73,8 +73,8 @@ _CODE_PATH = re.compile(
 # The start of a name, after a JSON escape or a terminal code that touches it.
 _NAME_START = re.compile(r"(?:\\[bfnrt]|\\u[0-9a-fA-F]{4}|\[[0-9;]*[A-Za-z])?(\w*)$")
 
-# A call or an index of source code, as in `secrets.token_urlsafe(32)`.
-_CODE_CALL = re.compile(r"[A-Za-z_][\w.]*[(\[]")
+# A whole call or index of source code, as in `hashlib.sha256(raw).hexdigest()`.
+_CODE_CALL = re.compile(r"[A-Za-z_][\w.]*(?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\[\]\n]*\])(?![\w!#$%&*@^])")
 
 # (rule id, pattern, triggers). A pattern with a group named `v` redacts only
 # that group; otherwise the whole match is redacted. Triggers are lower-case
@@ -129,15 +129,6 @@ _RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         r"[^\"\n]{0,40}?\b(?P<v>[0-9a-fA-F]{64})\b",
         ("netsuite", "token", "consumer"),
     ),
-    (
-        # `v` runs to the closing quote of its own JSON level, or to the end of a bare word.
-        "credential_assignment",
-        r"(?P<name>(?i:\b(?:pass|pwd)|" + _SECRET_KEY_NAMES + r"|token)"
-        r"(?:(?i:_base)|_?\d+|(?:_(?!(?:FILE|PATH|URL|URI|NAME|ID|TYPE)\b)[A-Z0-9]+)+)?)"
-        r"(?P<sep>(?P<kq>\\*[\"'])?[ \t]*[:=][ \t]*)(?P<q>\\*[\"'])?"
-        r"(?P<v>(?(q)(?:(?!(?<!\\)(?P=q)).){8,4096}(?=(?P=q))|(?!))|[^\s\"'\\,;)}\]]{8,})",
-        ("pass", "pwd", "secret", "key", "token"),
-    ),
 )
 
 
@@ -156,44 +147,121 @@ _COMPILED: Tuple[Tuple[str, "re.Pattern[str]", Tuple[str, ...]], ...] = tuple(
 )
 
 
-def _is_code(match: "re.Match[str]") -> bool:
-    """Tell whether the bare value of an assignment is source code, not a secret."""
-    value, separator = match.group("v"), match.group("sep")
-    before = _NAME_START.search(match.string[max(0, match.start() - 64):match.start()])
+# A credential name, its sign and the opening quote of its value. A value can stand on
+# the next line, but a next line that is an assignment leaves the variable empty.
+_ASSIGNMENT = re.compile(
+    r"(?P<name>(?i:" + _TOKEN_START + r"(?:pass|pwd)|" + _SECRET_KEY_NAMES + r"|token)"
+    r"(?:(?i:_base)|_?\d+|(?:_(?!(?:FILE|PATH|URL|URI|NAME|ID|TYPE)\b)[A-Z0-9]{1,24}){1,4})?)"
+    r"(?P<sep>(?P<kq>\\*[\"'])?[ \t]*[:=][ \t]*(?:(?:\s|\\+[nrt])+(?![A-Za-z_][\w.-]*[ \t]*[:=]))?)"
+    r"(?P<q>\\*[\"'](?![\s,;)}\]]))?"
+)
+_ASSIGNMENT_TRIGGERS = ("pass", "pwd", "secret", "key", "token")
+_STRONG_NAME = re.compile(_SECRET_KEY_NAMES, re.IGNORECASE)
+_BARE_VALUE = re.compile(r"[^\s\"'\\,;)}\]]{8,}")
+_QUOTE_RUN = re.compile(r"(?<!\\)(\\*)([\"'])|\n")
+# What follows a double quote that ends a JSON string.
+_STRING_END = re.compile(r"(?:\s|\\+[nrt])*(?:[,:}\]]|$)")
+_MIN_VALUE = 8
+_MAX_QUOTED = 4096
+# The start of a value is enough to tell source code from a secret.
+_MAX_JUDGED = 512
+
+
+def _closing_quote(text: str, start: int, opening: str) -> Optional[int]:
+    """Find where a quoted value ends, or None when its string ends first.
+
+    Each level of JSON doubles the backslashes before a quote, so their number
+    tells a closing quote from an escaped one and from the end of an outer string.
+    """
+    depth, quote = len(opening) - 1, opening[-1]
+    for run in _QUOTE_RUN.finditer(text, start, start + _MAX_QUOTED):
+        if run.group(2) is None:
+            return None
+        if run.group(2) != quote:
+            if quote == "'" and _STRING_END.match(text, run.end()):
+                return None
+            continue
+        extra = len(run.group(1)) - depth
+        if extra < 0:
+            return None
+        if extra % (2 * (depth + 1)) == 0:
+            return run.start() + extra
+    return None
+
+
+def _is_code(text: str, match: "re.Match[str]", value: str, start: int, quoted: bool) -> bool:
+    """Tell whether the value of an assignment is source code, not a secret."""
+    before = _NAME_START.search(text[max(0, match.start() - 64):match.start()])
     name = (before.group(1) if before else "") + match.group("name")
-    in_environment = separator == "=" and name == name.upper()
-    if match.group("name").lower().startswith("token") and "secret" not in name.lower() and not in_environment:
-        # Source code often names a variable `token`, so its value must look random.
-        random = len(value) >= 16 and not re.search(r"\s", value)
-        if not random or not (match.group("q") or re.search(r"\d", value)):
-            return True
-    if match.group("q") or in_environment:
+    in_environment = match.group("sep") == "=" and name == name.upper()
+    if in_environment:
         return False
-    spaced = re.fullmatch(r"\s+=\s+", separator) is not None
-    return (
-        value == name
-        or _CODE_PATH.fullmatch(value) is not None
-        or (spaced and _CODE_CALL.match(value) is not None)
-    )
+    if match.group("name")[:5].lower() == "token" and not _STRONG_NAME.search(name):
+        # Source code often names a variable `token`, so its value must look random.
+        word = value.strip()
+        if len(word) < 16 or re.search(r"\s", word) or not (quoted or re.search(r"\d", word)):
+            return True
+    if quoted:
+        return False
+    if value == name or _CODE_PATH.fullmatch(value):
+        return True
+    spaced = re.fullmatch(r"[ \t]+=[ \t]+", match.group("sep")) is not None
+    return spaced and _CODE_CALL.match(text, start, start + _MAX_QUOTED) is not None
+
+
+def _redact_assignments(text: str, hits: Counter) -> str:
+    rule_id = "credential_assignment"
+    marker = REDACTION_MARKER.format(rule=rule_id)
+    spans: List[Tuple[int, int, str]] = []
+    bare_end = 0
+    match = _ASSIGNMENT.search(text)
+    while match:
+        # The search goes on inside the value, which can contain another assignment.
+        resume = match.end("sep")
+        start, opening = match.end(), match.group("q")
+        end = _closing_quote(text, start, opening) if opening else None
+        if end is None:
+            # Two bare values that overlap have the same end, so the text is read once.
+            if start >= bare_end:
+                bare = _BARE_VALUE.match(text, start)
+                bare_end = bare.end() if bare else start
+            end = bare_end
+        value = text[start:min(end, start + _MAX_JUDGED)]
+        if (
+            len(value) >= _MIN_VALUE
+            and not _PLACEHOLDER_VALUE.match(value)
+            and not _is_code(text, match, value, start, opening is not None)
+        ):
+            hits[rule_id] += 1
+            if spans and start < spans[-1][1]:
+                first, last, replacement = spans[-1]
+                spans[-1] = (first, max(last, end), replacement)
+            else:
+                # A bare JSON value, such as a number, needs quotes around the marker.
+                quote = "" if opening else match.group("kq") or ""
+                spans.append((start, end, quote + marker + quote))
+        match = _ASSIGNMENT.search(text, resume)
+    parts, position = [], 0
+    for start, end, replacement in spans:
+        parts += [text[position:start], replacement]
+        position = end
+    return "".join(parts) + text[position:]
 
 
 def _replacer(rule_id: str, hits: Counter) -> Callable[["re.Match[str]"], str]:
     marker = REDACTION_MARKER.format(rule=rule_id)
 
     def replace(match: "re.Match[str]") -> str:
-        groups = match.re.groupindex
-        if "v" not in groups:
+        if "v" in match.re.groupindex and match.group("v") is not None:
+            if _PLACEHOLDER_VALUE.match(match.group("v")):
+                return match.group(0)
             hits[rule_id] += 1
-            return marker
-        is_assignment = "name" in groups
-        if _PLACEHOLDER_VALUE.match(match.group("v")) or (is_assignment and _is_code(match)):
-            return match.group(0)
+            start = match.start("v") - match.start(0)
+            end = match.end("v") - match.start(0)
+            whole = match.group(0)
+            return whole[:start] + marker + whole[end:]
         hits[rule_id] += 1
-        start, end = match.start("v") - match.start(), match.end("v") - match.start()
-        # A bare JSON value, such as a number, needs quotes around the marker.
-        quote = match.group("kq") or "" if is_assignment and not match.group("q") else ""
-        whole = match.group(0)
-        return whole[:start] + quote + marker + quote + whole[end:]
+        return marker
 
     return replace
 
@@ -207,6 +275,8 @@ def redact_text(text: str) -> Tuple[str, Counter]:
     for rule_id, pattern, triggers in _COMPILED:
         if any(trigger in folded for trigger in triggers):
             text = pattern.sub(_replacer(rule_id, hits), text)
+    if any(trigger in folded for trigger in _ASSIGNMENT_TRIGGERS):
+        text = _redact_assignments(text, hits)
     return text, hits
 
 

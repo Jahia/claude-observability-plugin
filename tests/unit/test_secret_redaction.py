@@ -213,7 +213,7 @@ def test_an_environment_token_is_redacted_whatever_its_form(value: str, before: 
 @pytest.mark.parametrize("depth", [0, 1, 2, 3])
 @pytest.mark.parametrize("value", [
     RANDOM, j("q7Zr ", "kL2m"), j("correct horse", " battery"), j("q7ZrT9wX", ";kL2m"), j("q7Zr)", "T9wX,kL"),
-    j('q7ZrT9"', "wXkL2m"),
+    j('q7ZrT9"', "wXkL2m"), j("q7ZrT9wX", "\\"), j("q7ZrT9wX", '\\"kL2m'), j("it's ", "q7ZrT9wX"),
 ])
 @pytest.mark.parametrize("name", ["password", "client_secret", "SECRET_ACCESS_KEY"])
 def test_a_quoted_value_is_redacted_whole_at_each_level_of_json(name: str, value: str, depth: int) -> None:
@@ -255,6 +255,50 @@ def test_an_aws_header_in_nested_json_is_redacted(name: str, depth: int) -> None
         text = json.dumps(text)
     assert_clean(sr.redact_text(text)[0], secret)
     assert_clean(sr.redact_text(f"{name}={secret}")[0], secret)
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+@pytest.mark.parametrize("text", [
+    "token=abc&password={}",
+    "token = connect(password={})",
+    'grep "token=\'" .env; DB_PASSWORD={} # it\'s',
+    '"token=" and then DB_PASSWORD="{}"',
+    '"PASSWORD=" and then DB_PASSWORD="{}"',
+    "TOKEN_PASSWORD: {}",
+    "password = {}(x",
+    "password:\n{}",
+    "password:\t{}",
+    'token="{} "',
+])
+def test_a_secret_beside_another_name_or_quote_is_redacted(text: str, depth: int) -> None:
+    secret = j("q7ZrT9wXkL2m", "Summer2024")
+    value = text.format(secret)
+    for _ in range(depth):
+        value = json.dumps(value)
+    redacted, _ = sr.redact_attribute_value(value)
+    assert_clean(redacted, secret)
+    assert redacted != sr.INVALID_JSON_MARKER
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+@pytest.mark.parametrize("quote, other", [("'", '"'), ('"', "'")])
+def test_a_quoted_value_with_the_other_quote_is_redacted(quote: str, other: str, depth: int) -> None:
+    halves = j("q7Zr", "T9wX"), j("kL2m", "P4sV")
+    text = f"DB_PASSWORD={quote}{halves[0]}{other}{halves[1]}{quote} make deploy"
+    for _ in range(depth):
+        text = json.dumps(text)
+    redacted, _ = sr.redact_attribute_value(text)
+    for half in halves:
+        assert_clean(redacted, half)
+    assert redacted.count("make deploy") == 1
+
+
+@pytest.mark.parametrize("payload", [
+    {"a": "secret='", "n": ["it's"]}, ["password=", 123456789, "x"], {"password": "a\\", "after": "it's kept"},
+])
+def test_a_stray_quote_does_not_break_the_json(payload: Any) -> None:
+    text = json.dumps(payload)
+    assert sr.redact_attribute_value(text) == (text, Counter())
 
 
 def test_a_url_password_without_a_user_is_redacted() -> None:
@@ -400,11 +444,14 @@ def test_large_attribute_is_scanned_quickly() -> None:
     assert hits["github_token"] == 1
 
 
-def test_a_repeated_key_name_is_scanned_quickly() -> None:
+@pytest.mark.parametrize("unit", [
+    "token=", "SECRET_", "password=\"", "password='a ", "token=abcdefgh ", "secret = f(", "secret:\\", "secret: \n",
+])
+def test_a_repeated_pattern_is_scanned_quickly(unit: str) -> None:
     import time
 
     start = time.process_time()
-    sr.redact_text("token=" * 100_000)
+    sr.redact_text(unit * (300_000 // len(unit)))
     assert time.process_time() - start < 5.0
 
 
