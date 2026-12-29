@@ -187,7 +187,8 @@ def test_a_credential_word_inside_a_longer_name_is_redacted(name: str) -> None:
     assert_clean(sr.redact_text(f"{name}={secret}")[0], secret)
 
 
-@pytest.mark.parametrize("value", [j("summer2024", "Password"), j("jahia2024", "Pass"), j("summer", "Password"), j("a.b2024", "Pass")])
+@pytest.mark.parametrize("value", [j("summer2024", "Password"), j("jahia2024", "Pass"), j("summer", "Password"), j("a.b2024", "Pass"),
+    j("summer", "_password"), j("acme.our", "SummerPassword"), j("summer2024.my", "Password")])
 def test_a_password_that_ends_with_a_credential_word_is_redacted(value: str) -> None:
     assert_clean(sr.redact_text(f"DB_PASSWORD={value}")[0], value)
 

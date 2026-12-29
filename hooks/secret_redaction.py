@@ -169,10 +169,12 @@ def _replacer(rule_id: str, hits: Counter) -> Callable[["re.Match[str]"], str]:
     def replace(match: "re.Match[str]") -> str:
         if "v" in match.re.groupindex and match.group("v") is not None:
             value = match.group("v")
-            # A reference to a variable stands unquoted in an assignment, never in a URL.
-            quoted = match.string[match.start("v") - 1] in "\"'"
+            # A reference to a variable stands unquoted in an assignment of source code,
+            # never in a URL or in an environment assignment such as `DB_PASSWORD=value`.
+            before = match.string[match.start(0):match.start("v")]
+            literal = before[-1] in "\"'" or re.fullmatch(r"[A-Z0-9_]+=", before)
             is_reference = (
-                rule_id == "credential_assignment" and not quoted and _REFERENCE_VALUE.fullmatch(value)
+                rule_id == "credential_assignment" and not literal and _REFERENCE_VALUE.fullmatch(value)
             )
             if is_reference or _PLACEHOLDER_VALUE.match(value):
                 return match.group(0)
