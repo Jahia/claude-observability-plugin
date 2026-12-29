@@ -213,6 +213,7 @@ def test_an_environment_token_is_redacted_whatever_its_form(value: str, before: 
 @pytest.mark.parametrize("depth", [0, 1, 2, 3])
 @pytest.mark.parametrize("value", [
     RANDOM, j("q7Zr ", "kL2m"), j("correct horse", " battery"), j("q7ZrT9wX", ";kL2m"), j("q7Zr)", "T9wX,kL"),
+    j(")q7Zr", "T9wXkL"), j(", q7Zr", "T9wXkL"), j(" q7Zr", "T9wXkL"), j("}q7Zr", "T9wXkL"), j("q7ZrT9wX", "\nkL2m"),
     j('q7ZrT9"', "wXkL2m"), j("q7ZrT9wX", "\\"), j("q7ZrT9wX", '\\"kL2m'), j("it's ", "q7ZrT9wX"),
 ])
 @pytest.mark.parametrize("name", ["password", "client_secret", "SECRET_ACCESS_KEY"])
@@ -269,6 +270,16 @@ def test_an_aws_header_in_nested_json_is_redacted(name: str, depth: int) -> None
     "password:\n{}",
     "password:\t{}",
     'token="{} "',
+    'password=" {}"',
+    'password=",1{}"',
+    'password="){}"',
+    "DB_PASSWORD='ab\",cd{}'",
+    "DB_PASSWORD='ab\"cd {}'",
+    "DB_PASSWORD='ab\":{}'",
+    "DB_PASSWORD='ab\"}}{}'",
+    'password="not closed {}',
+    'password="not closed {}\nnext line',
+    "SECRET_KEY_FOR_THE_PAYMENT_GATEWAY_OF_PROD={}",
 ])
 def test_a_secret_beside_another_name_or_quote_is_redacted(text: str, depth: int) -> None:
     secret = j("q7ZrT9wXkL2m", "Summer2024")
@@ -294,7 +305,7 @@ def test_a_quoted_value_with_the_other_quote_is_redacted(quote: str, other: str,
 
 
 @pytest.mark.parametrize("payload", [
-    {"a": "secret='", "n": ["it's"]}, ["password=", 123456789, "x"], {"password": "a\\", "after": "it's kept"},
+    {"a": "secret='", "n": ["it's"]}, {"pattern": "export DB_PASSWORD=", "path": "src"}, [{"p": "a secret="}, "b"], ["password=", 123456789, "x"], {"password": "a\\", "after": "it's kept"},
 ])
 def test_a_stray_quote_does_not_break_the_json(payload: Any) -> None:
     text = json.dumps(payload)
@@ -446,6 +457,7 @@ def test_large_attribute_is_scanned_quickly() -> None:
 
 @pytest.mark.parametrize("unit", [
     "token=", "SECRET_", "password=\"", "password='a ", "token=abcdefgh ", "secret = f(", "secret:\\", "secret: \n",
+    "password='a\" ", "password='\\n\"\\n", 'secret="} ', "password='a\", ", "secret=\" ",
 ])
 def test_a_repeated_pattern_is_scanned_quickly(unit: str) -> None:
     import time

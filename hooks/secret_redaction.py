@@ -151,42 +151,56 @@ _COMPILED: Tuple[Tuple[str, "re.Pattern[str]", Tuple[str, ...]], ...] = tuple(
 # the next line, but a next line that is an assignment leaves the variable empty.
 _ASSIGNMENT = re.compile(
     r"(?P<name>(?i:" + _TOKEN_START + r"(?:pass|pwd)|" + _SECRET_KEY_NAMES + r"|token)"
-    r"(?:(?i:_base)|_?\d+|(?:_(?!(?:FILE|PATH|URL|URI|NAME|ID|TYPE)\b)[A-Z0-9]{1,24}){1,4})?)"
+    r"(?:(?i:_base)|_?\d+|(?:_(?!(?:FILE|PATH|URL|URI|NAME|ID|TYPE)\b)[A-Z0-9]{1,32}){1,12})?)"
     r"(?P<sep>(?P<kq>\\*[\"'])?[ \t]*[:=][ \t]*(?:(?:\s|\\+[nrt])+(?![A-Za-z_][\w.-]*[ \t]*[:=]))?)"
-    r"(?P<q>\\*[\"'](?![\s,;)}\]]))?"
+    r"(?P<q>\\*[\"'])?"
 )
 _ASSIGNMENT_TRIGGERS = ("pass", "pwd", "secret", "key", "token")
 _STRONG_NAME = re.compile(_SECRET_KEY_NAMES, re.IGNORECASE)
 _BARE_VALUE = re.compile(r"[^\s\"'\\,;)}\]]{8,}")
-_QUOTE_RUN = re.compile(r"(?<!\\)(\\*)([\"'])|\n")
-# What follows a double quote that ends a JSON string.
-_STRING_END = re.compile(r"(?:\s|\\+[nrt])*(?:[,:}\]]|$)")
+_QUOTE_RUN = re.compile(r"(?<!\\)(?:(\\*)([\"'])|(\\+)[nr])|\n")
 _MIN_VALUE = 8
 _MAX_QUOTED = 4096
 # The start of a value is enough to tell source code from a secret.
 _MAX_JUDGED = 512
+# What follows a quote that ends a JSON string.
+_SPACE = r"(?:\s|\\+[nrt])*"
+_STRING_END = re.compile(
+    _SPACE + r"(?:$|(?:[}\]]" + _SPACE + r")+(?:$|,|\\*\")|[,:]" + _SPACE + r"\\*\")"
+)
 
 
-def _closing_quote(text: str, start: int, opening: str) -> Optional[int]:
-    """Find where a quoted value ends, or None when its string ends first.
+def _value_end(text: str, start: int, opening: str) -> int:
+    """Find where a quoted value ends: at its closing quote, or where its line or string ends.
 
     Each level of JSON doubles the backslashes before a quote, so their number
     tells a closing quote from an escaped one and from the end of an outer string.
     """
     depth, quote = len(opening) - 1, opening[-1]
-    for run in _QUOTE_RUN.finditer(text, start, start + _MAX_QUOTED):
+    limit = min(len(text), start + _MAX_QUOTED)
+    for run in _QUOTE_RUN.finditer(text, start, limit):
         if run.group(2) is None:
-            return None
-        if run.group(2) != quote:
-            if quote == "'" and _STRING_END.match(text, run.end()):
-                return None
-            continue
-        extra = len(run.group(1)) - depth
-        if extra < 0:
-            return None
-        if extra % (2 * (depth + 1)) == 0:
-            return run.start() + extra
-    return None
+            # A line break inside the outer string, or a real one.
+            if run.group(3) is None or len(run.group(3)) * 2 == depth + 1:
+                return run.start()
+        elif run.group(2) == quote:
+            extra = len(run.group(1)) - depth
+            if extra < 0:
+                return run.start()
+            if extra % (2 * (depth + 1)) == 0:
+                return run.start() + extra
+        elif quote == "'" and _STRING_END.match(text, run.end()):
+            return run.start()
+    return limit
+
+
+def _closes_a_string(text: str, match: "re.Match[str]") -> bool:
+    """Tell whether the quote after the sign ends a string that contains the name."""
+    if match.group("kq"):
+        return False
+    key = re.search(r"[\w.-]*$", text[max(0, match.start() - 64):match.start()])
+    key_start = match.start() - (len(key.group()) if key else 0)
+    return text.endswith(match.group("q"), 0, key_start) or _STRING_END.match(text, match.end()) is not None
 
 
 def _is_code(text: str, match: "re.Match[str]", value: str, start: int, quoted: bool) -> bool:
@@ -219,8 +233,9 @@ def _redact_assignments(text: str, hits: Counter) -> str:
         # The search goes on inside the value, which can contain another assignment.
         resume = match.end("sep")
         start, opening = match.end(), match.group("q")
-        end = _closing_quote(text, start, opening) if opening else None
-        if end is None:
+        if opening:
+            end = start if _closes_a_string(text, match) else _value_end(text, start, opening)
+        else:
             # Two bare values that overlap have the same end, so the text is read once.
             if start >= bare_end:
                 bare = _BARE_VALUE.match(text, start)
