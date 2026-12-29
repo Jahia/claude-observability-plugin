@@ -310,9 +310,14 @@ def test_a_quoted_value_with_the_other_quote_is_redacted(quote: str, other: str,
     assert redacted.count("make deploy") == 1
 
 
-def test_the_first_word_after_a_quote_that_never_closes_is_redacted() -> None:
+@pytest.mark.parametrize("depth", [0, 1, 2])
+@pytest.mark.parametrize("text", ['token="{} expired', 'token="{}"', 'token="\n{}"', 'token="\n\t {} expired"', "token: '\n{}'"])
+def test_the_first_word_of_a_quoted_token_needs_no_digit(text: str, depth: int) -> None:
     secret = j("AbCdEfGhIj", "KlMnOpQrSt")
-    assert_clean(sr.redact_text(f'token="{secret} expired')[0], secret)
+    value = text.format(secret)
+    for _ in range(depth):
+        value = json.dumps(value)
+    assert_clean(sr.redact_text(value)[0], secret)
 
 
 @pytest.mark.parametrize("depth", [0, 1, 2])
