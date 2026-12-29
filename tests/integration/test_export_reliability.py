@@ -315,11 +315,10 @@ def test_only_the_worker_of_a_session_end_imports_the_sdk(tmp_path, event, optio
     )
     (tmp_path / "opentelemetry.py").write_text("trace = None\n")
     env = {
-        **os.environ,
+        **{name: value for name, value in os.environ.items() if "LANGFUSE" not in name},
         "PYTHONPATH": str(tmp_path),
         "CC_LANGFUSE_STATE_DIR": str(log.parent),
         "CC_LANGFUSE_DEBUG": "true",
-        "CC_LANGFUSE_NO_DETACH": "",
         "LANGFUSE_PUBLIC_KEY": "pk",
         "LANGFUSE_SECRET_KEY": "sk",
         "LANGFUSE_BASE_URL": "http://127.0.0.1:9",
