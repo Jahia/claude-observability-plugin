@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "langfuse>=4.7,<5",
+#   "langfuse==4.18.0",
 # ]
 # ///
 """Re-send Claude Code turns that never reached Langfuse.

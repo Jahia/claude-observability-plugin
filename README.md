@@ -27,7 +27,7 @@ Desktop **Chat** mode runs no Claude Code hooks and is not traced.
 The plugin needs [uv](https://docs.astral.sh/uv/) on `PATH`. The hook runs as a
 uv script and installs the Langfuse SDK from its own inline script metadata.
 Machines without uv fall back to Python 3.10+ as `python3` with
-`langfuse>=4.7,<5` installed.
+`langfuse==4.18.0` installed.
 
 Without a usable runtime the hook writes the reason to its log and exits. It
 never blocks or slows Claude Code.
