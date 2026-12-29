@@ -61,6 +61,12 @@
       "description": "Upload images to Langfuse and show them in the trace. This includes pasted images and screenshots from tool results. Your Langfuse deployment must support media upload. Set to false to show short text markers instead.",
       "default": true
     },
+    "CC_LANGFUSE_CAPTURE_HISTORY": {
+      "type": "boolean",
+      "title": "Capture conversation history",
+      "description": "Repeat the whole conversation so far in the input of each LLM call. Off, each LLM call shows only the messages since the previous call. A long session then sends tens of times less data.",
+      "default": false
+    },
     "CC_LANGFUSE_REDACT_SECRETS": {
       "type": "boolean",
       "title": "Redact secrets",

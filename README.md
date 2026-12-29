@@ -58,6 +58,13 @@ secret key is held in your OS keychain, not in a file.
 `/plugin configure` also lists the optional settings, such as the user ID,
 debug logging, and image capture, with their defaults.
 
+### Conversation history
+
+By default, the input of each LLM call in Langfuse contains only the messages
+since the previous call. The earlier messages are in the earlier calls of the
+session. Set `CC_LANGFUSE_CAPTURE_HISTORY` to `true` to repeat the whole
+conversation in each input. A long session then sends tens of times more data.
+
 ## Updating
 
 Automatic updates are off for marketplaces outside Anthropic's, so you run the

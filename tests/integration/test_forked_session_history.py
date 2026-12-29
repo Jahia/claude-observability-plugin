@@ -6,8 +6,15 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 ORIGINAL_SESSION = "aaaaaaaa-1111-1111-1111-111111111111"
 FORK_SESSION = "bbbbbbbb-2222-2222-2222-222222222222"
+
+
+@pytest.fixture(autouse=True)
+def capture_history(hook_module: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hook_module, "CAPTURE_HISTORY", True)
 
 
 def turn_rows(session_id: str, index: int) -> list[dict[str, Any]]:

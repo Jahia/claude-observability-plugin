@@ -44,6 +44,9 @@ CAPTURE_IMAGES = (_opt("CC_LANGFUSE_CAPTURE_IMAGES") or "true").lower() == "true
 # Secret redaction is on unless explicitly turned off: transcripts carry
 # whatever a session printed, including credentials.
 REDACT_SECRETS = (_opt("CC_LANGFUSE_REDACT_SECRETS") or "true").lower() != "false"
+# Off by default: the whole conversation in each generation makes a long session
+# send tens of times its own size.
+CAPTURE_HISTORY = _opt("CC_LANGFUSE_CAPTURE_HISTORY").lower() == "true"
 OPERATOR_TAGS_VAR = "CC_LANGFUSE_TRACE_TAGS"
 try:
     MAX_CHARS = int(_opt("CC_LANGFUSE_MAX_CHARS") or "20000")
@@ -3180,13 +3183,14 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
 
     With history_prefix set, each generation input is the conversation up to
     that point: the prefix, this turn's user message, and the earlier steps
-    of this turn. Callers pass None when the history is not available,
-    and the inputs then keep the delta form.
+    of this turn. Callers pass None when the history is not available.
+    The inputs then keep the delta form: only the messages since the previous
+    generation. CC_LANGFUSE_CAPTURE_HISTORY=false, the default, selects it too.
     """
     cursor = cursor if cursor is not None else fresh_cursor()
     user_text, _ = truncate_text(extract_text_from_content(get_content_from_row(turn.user_msg)))
     history_messages: Optional[List[Dict[str, Any]]] = None
-    if history_prefix is not None:
+    if CAPTURE_HISTORY and history_prefix is not None:
         history_messages = list(history_prefix)
         # Same shape as in build_turn_history_messages, so this turn sees its
         # own images the way later turns see them in the history.
@@ -4068,7 +4072,7 @@ def _emit_new_turns_under_session_lock(
 
     # One full-file pass per firing serves every turn emitted below.
     session_history = None
-    if turns or session_state.open_turn:
+    if CAPTURE_HISTORY and (turns or session_state.open_turn):
         session_history = build_session_history(
             transcript_path,
             get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
