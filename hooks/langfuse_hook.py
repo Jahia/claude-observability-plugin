@@ -44,8 +44,6 @@ CAPTURE_IMAGES = (_opt("CC_LANGFUSE_CAPTURE_IMAGES") or "true").lower() == "true
 # Secret redaction is on unless explicitly turned off: transcripts carry
 # whatever a session printed, including credentials.
 REDACT_SECRETS = (_opt("CC_LANGFUSE_REDACT_SECRETS") or "true").lower() != "false"
-# Off by default: the whole conversation in each generation makes a long session
-# send tens of times its own size.
 CAPTURE_HISTORY = _opt("CC_LANGFUSE_CAPTURE_HISTORY").lower() == "true"
 OPERATOR_TAGS_VAR = "CC_LANGFUSE_TRACE_TAGS"
 try:
@@ -279,7 +277,7 @@ def get_langfuse_config() -> Optional[LangfuseConfig]:
 
     # Export auth failures are swallowed downstream (capped background flush),
     # so this is the only place a torn key/host pair is still diagnosable.
-    sources = {s for s in (public_key_source, secret_key_source, host_source)}
+    sources = {public_key_source, secret_key_source, host_source}
     if len(sources) > 1:
         info(
             "Langfuse config is mixed-source: public_key from "
@@ -3228,11 +3226,11 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
     only gates which spans are actually created. Without a cursor everything
     is emitted (one-shot behavior).
 
-    With history_prefix set, each generation input is the conversation up to
-    that point: the prefix, this turn's user message, and the earlier steps
-    of this turn. Callers pass None when the history is not available.
-    The inputs then keep the delta form: only the messages since the previous
-    generation. CC_LANGFUSE_CAPTURE_HISTORY=false, the default, selects it too.
+    With CAPTURE_HISTORY on and history_prefix set, each generation input is
+    the conversation up to that point: the prefix, this turn's user message,
+    and the earlier steps of this turn. Callers pass None when the history is
+    not available. Otherwise the inputs keep the delta form: only the messages
+    since the previous generation.
     """
     cursor = cursor if cursor is not None else fresh_cursor()
     # Same shape as in build_turn_history_messages, so this turn sees its
