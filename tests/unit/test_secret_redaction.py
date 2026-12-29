@@ -105,11 +105,19 @@ def test_url_credentials_keep_user_and_host() -> None:
     assert hits["url_credentials"] == 1
 
 
-def test_a_url_password_that_contains_a_credential_word_is_redacted() -> None:
-    value = j("jahia", "password", "12")
-    redacted, hits = sr.redact_text(f"https://root:{value}@db.internal/")
-    assert_clean(redacted, value)
-    assert hits["url_credentials"] == 1
+@pytest.mark.parametrize("value", [
+    j("jahia", "password", "12"), j("jahia", "password"), j("%40", "q7Zr%21"), j("$", "9kq!T7wx"), j("*", "q7ZrT9wX"),
+])
+@pytest.mark.parametrize("text", ["https://root:{}@db.internal/", "DB_PASSWORD={}", '{{"password": "{}"}}'])
+def test_a_password_that_looks_like_a_placeholder_is_redacted(text: str, value: str) -> None:
+    redacted, _ = sr.redact_text(text.format(value))
+    assert value not in redacted
+
+
+@pytest.mark.parametrize("value", ["${DB_PASSWORD}", "$DB_PASSWORD", "<password>", "****"])
+def test_a_placeholder_in_a_url_is_kept(value: str) -> None:
+    text = f"postgres://app:{value}@db.internal/app"
+    assert sr.redact_text(text) == (text, {})
 
 
 SESSION_TOKEN = j("IQoJb3JpZ2luX2Vj", "EXAMPLE", B62[:40], "%2F", B62[:20], "%3D")

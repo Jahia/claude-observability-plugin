@@ -51,18 +51,20 @@ _SECRET_KEY_NAMES = (
     r"|refresh[_-]?token|private[_-]?key|secret[_-]?key|session[_-]?token"
 )
 
-# Values that look like an assignment but are placeholders or references, not
-# secrets. Checked against the captured value only.
+# Values that are placeholders, not secrets. Checked against the captured value
+# only, which can stop before a closing bracket. A first character is not enough:
+# a password can start with `$`, or with `%` when a URL encodes it.
 _PLACEHOLDER_VALUE = re.compile(
-    r"^(?:[$<{%*]|\[REDACTED|x{6,}$|null$|none$|true$|false$|undefined$|redacted$|changeme$)",
+    r"^(?:\$[{(]|\$[a-z_]\w*$|<[\w .:-]+>?$|\{\{|\{[a-z_][\w.]*$|%\(|%[a-z_]+%$|\*+$"
+    r"|\[REDACTED|x{6,}$|null$|none$|true$|false$|undefined$|redacted$|changeme$)",
     re.IGNORECASE,
 )
 
 # Values that are code, not secrets: an identifier or attribute path that itself
 # names a credential, as in `secret_key=secret_key` or `api_key=settings.API_KEY`.
-# Matched whole, case-insensitively.
+# Matched whole, case-insensitively, on an unquoted value of an assignment.
 _REFERENCE_VALUE = re.compile(
-    r"(?:[a-z_][a-z0-9_]*\.)*[a-z_]*(?:" + _SECRET_KEY_NAMES + r")[a-z0-9_]*",
+    r"(?:[a-z_][a-z0-9_]*\.)*_*(?:[a-z]+_+)*(?:" + _SECRET_KEY_NAMES + r")(?:_+[a-z]+)*",
     re.IGNORECASE,
 )
 
@@ -149,8 +151,11 @@ def _replacer(rule_id: str, hits: Counter) -> Callable[["re.Match[str]"], str]:
     def replace(match: "re.Match[str]") -> str:
         if "v" in match.re.groupindex and match.group("v") is not None:
             value = match.group("v")
-            # A reference to a variable stands in an assignment, never in a URL.
-            is_reference = rule_id == "credential_assignment" and _REFERENCE_VALUE.fullmatch(value)
+            # A reference to a variable stands unquoted in an assignment, never in a URL.
+            quoted = match.string[match.start("v") - 1] in "\"'"
+            is_reference = (
+                rule_id == "credential_assignment" and not quoted and _REFERENCE_VALUE.fullmatch(value)
+            )
             if is_reference or _PLACEHOLDER_VALUE.match(value):
                 return match.group(0)
             hits[rule_id] += 1
