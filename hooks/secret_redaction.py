@@ -128,8 +128,14 @@ _RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
 )
 
 
+# The first `\b` of a rule marks the start of a token. In a JSON attribute, a token
+# at the start of a line follows the letter of an escape (`\n`, `\t`), and in
+# terminal output it follows the `m` of a colour code: neither is a `\b`.
+_TOKEN_START = r"(?:\b|(?<=\\[bfnrt])|(?<=[\[;0-9]m))"
+
 _COMPILED: Tuple[Tuple[str, "re.Pattern[str]", Tuple[str, ...]], ...] = tuple(
-    (rule_id, re.compile(pattern), triggers) for rule_id, pattern, triggers in _RULES
+    (rule_id, re.compile(pattern.replace(r"\b", _TOKEN_START, 1)), triggers)
+    for rule_id, pattern, triggers in _RULES
 )
 
 

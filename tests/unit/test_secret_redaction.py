@@ -60,6 +60,16 @@ def test_each_token_format_is_redacted(rule: str, secret: str) -> None:
     assert redacted.startswith("output: ") and redacted.endswith(" done")
 
 
+@pytest.mark.parametrize("before", ["\n", "\t", "\x1b[32m"])
+@pytest.mark.parametrize("rule,secret", sorted(FAKES.items()))
+def test_a_token_after_an_escape_is_redacted_in_a_json_attribute(rule: str, secret: str, before: str) -> None:
+    attribute = json.dumps([{"output": f"result{before}{secret}"}])
+    redacted, hits = sr.redact_attribute_value(attribute)
+    assert_clean(redacted, secret)
+    assert hits[rule] == 1
+    json.loads(redacted)
+
+
 def test_private_key_block_is_redacted_whole() -> None:
     body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7"
     block = j("-----BEGIN ", "RSA PRIVATE KEY-----\n", body, "\n-----END ", "RSA PRIVATE KEY-----")
