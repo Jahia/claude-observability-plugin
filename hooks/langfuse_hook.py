@@ -265,7 +265,6 @@ def get_langfuse_config() -> Optional[LangfuseConfig]:
     public_key, public_key_source = _core_opt("LANGFUSE_PUBLIC_KEY")
     secret_key, secret_key_source = _core_opt("LANGFUSE_SECRET_KEY")
     host, host_source = _core_opt("LANGFUSE_BASE_URL")
-    host = host or "https://cloud.langfuse.com"
     user_id = _core_opt("LANGFUSE_USER_ID")[0] or None
     trace_seed = _opt("CC_LANGFUSE_TRACE_SEED") or None
     parent_trace_id, parent_span_id = get_parent_trace_context_from_env()
@@ -275,17 +274,17 @@ def get_langfuse_config() -> Optional[LangfuseConfig]:
         info("CC_LANGFUSE_TRACE_SEED ignored: parent trace context takes precedence")
         trace_seed = None
 
-    if not public_key or not secret_key:
+    if not public_key or not secret_key or not host:
         return None
 
     # Export auth failures are swallowed downstream (capped background flush),
     # so this is the only place a torn key/host pair is still diagnosable.
-    sources = {s for s in (public_key_source, secret_key_source, host_source) if s}
+    sources = {s for s in (public_key_source, secret_key_source, host_source)}
     if len(sources) > 1:
         info(
             "Langfuse config is mixed-source: public_key from "
             f"{public_key_source}, secret_key from {secret_key_source}, "
-            f"base_url from {host_source or 'default'} — mismatched key/host "
+            f"base_url from {host_source} — mismatched key/host "
             "pairs fail with 401 and traces are dropped."
         )
 
@@ -300,12 +299,8 @@ def get_langfuse_config() -> Optional[LangfuseConfig]:
     )
 
 def _missing_langfuse_keys() -> List[str]:
-    missing = []
-    if not _core_opt("LANGFUSE_PUBLIC_KEY")[0]:
-        missing.append("LANGFUSE_PUBLIC_KEY")
-    if not _core_opt("LANGFUSE_SECRET_KEY")[0]:
-        missing.append("LANGFUSE_SECRET_KEY")
-    return missing
+    names = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_BASE_URL")
+    return [name for name in names if not _core_opt(name)[0]]
 
 def _plugin_load_identity() -> str:
     # CLAUDE_PLUGIN_DATA ends in "<plugin-name>-<identity>", so the identity this

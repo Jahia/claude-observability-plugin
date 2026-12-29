@@ -159,10 +159,10 @@ def main() -> int:
     options = plugin_options()
     public_key = resolve("LANGFUSE_PUBLIC_KEY", options)
     secret_key = resolve("LANGFUSE_SECRET_KEY", options)
-    host = resolve("LANGFUSE_BASE_URL", options) or "https://cloud.langfuse.com"
+    host = resolve("LANGFUSE_BASE_URL", options)
     user_id = resolve("LANGFUSE_USER_ID", options) or None
-    if not public_key or not secret_key:
-        print("Set LANGFUSE_SECRET_KEY (and LANGFUSE_PUBLIC_KEY if the plugin config lacks it).", file=sys.stderr)
+    if not public_key or not secret_key or not host:
+        print("Set LANGFUSE_SECRET_KEY (and LANGFUSE_PUBLIC_KEY and LANGFUSE_BASE_URL if the plugin config lacks them).", file=sys.stderr)
         return 2
     os.environ.update({"LANGFUSE_PUBLIC_KEY": public_key, "LANGFUSE_SECRET_KEY": secret_key, "LANGFUSE_BASE_URL": host})
     if user_id:
