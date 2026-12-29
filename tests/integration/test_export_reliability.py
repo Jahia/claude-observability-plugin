@@ -281,3 +281,26 @@ def test_spawn_detached_worker(hook_module, monkeypatch):
 def test_spawn_detached_worker_opt_out(hook_module, monkeypatch):
     monkeypatch.setenv("CC_LANGFUSE_NO_DETACH", "true")
     assert hook_module.spawn_detached_worker({}) is False
+
+
+def test_a_session_end_whose_export_is_not_confirmed_stays_open_for_the_next_run(
+    hook_module, fixture_transcript_path, seeded_langfuse, isolated_hook_state,
+):
+    transcript, config = fixture_transcript_path("tool_turn"), _config(hook_module)
+    asked = []
+
+    def emit(confirmed, **kwargs):
+        return hook_module.emit_new_turns_from_transcript(
+            seeded_langfuse, config, "sess", transcript,
+            commit_gate=lambda: asked.append(confirmed) or confirmed, **kwargs,
+        )
+
+    sent = emit(False, flush_deferred_agent_turns=True)
+    assert sent >= 1 and asked == [False], "one refused export ends the run"
+    assert list(isolated_hook_state.glob("*.session_end_claim"))
+    first_ids = [o.id for o in seeded_langfuse.observations]
+
+    seeded_langfuse.observations.clear()
+    assert emit(True) == sent, "the next Stop serves the request"
+    assert [o.id for o in seeded_langfuse.observations] == first_ids
+    assert not list(isolated_hook_state.glob("*.session_end*"))

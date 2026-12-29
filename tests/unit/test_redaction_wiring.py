@@ -82,3 +82,17 @@ def test_loader_failure_is_logged(hook_module: Any, monkeypatch: pytest.MonkeyPa
 
     assert hook_module.load_secret_redaction_mask() is None
     assert "Secret redaction unavailable" in hook_module.LOG_FILE.read_text()
+
+
+def test_the_fallback_client_keeps_the_mask(hook_module: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An SDK that refuses the exporter arguments still gets the mask."""
+    sentinel = object()
+
+    class OldSdk:
+        def __init__(self, *, public_key: str, secret_key: str, host: str, mask_otel_spans: Any) -> None:
+            self.mask = mask_otel_spans
+
+    monkeypatch.setattr(hook_module, "Langfuse", OldSdk)
+    monkeypatch.setattr(hook_module, "load_secret_redaction_mask", lambda: sentinel)
+
+    assert hook_module.create_langfuse_client(_config(hook_module)).mask is sentinel
