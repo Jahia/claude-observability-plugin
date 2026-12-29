@@ -179,6 +179,25 @@ def test_without_the_history_option_a_subagent_input_has_the_new_messages_only(
     assert "Question 2?" in second and "Question 1?" not in second
 
 
+def test_without_the_history_option_the_turn_with_the_image_shows_it(
+    hook_module, fake_langfuse, isolated_hook_state, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(hook_module, "CAPTURE_HISTORY", False)
+    transcript = tmp_path / f"{SESSION}.jsonl"
+    write_rows(transcript, [
+        user_row_with_image(SESSION, 1, "Look at this."),
+        assistant_row(SESSION, 1, [{"type": "text", "text": "Answer 1."}]),
+    ])
+
+    hook_module.emit_new_turns_from_transcript(
+        fake_langfuse, config_for(hook_module), SESSION, transcript
+    )
+
+    text, image = generation_inputs(fake_langfuse)[0]["content"]
+    assert text.startswith("Look at this.")
+    assert type(image).__name__ == "LangfuseMedia"
+
+
 def test_generation_input_within_turn_contains_tool_steps(
     hook_module, fake_langfuse, isolated_hook_state, tmp_path
 ):

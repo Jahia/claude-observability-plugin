@@ -61,9 +61,9 @@ debug logging, and image capture, with their defaults.
 ### Conversation history
 
 By default, the input of each LLM call in Langfuse contains only the messages
-since the previous call. The earlier messages are in the earlier calls of the
-session. Set `CC_LANGFUSE_CAPTURE_HISTORY` to `true` to repeat the whole
-conversation in each input. A long session then sends tens of times more data.
+since the previous call. Set `CC_LANGFUSE_CAPTURE_HISTORY` to `true` to repeat
+the whole conversation in each input. A long session then sends tens of times
+more data.
 
 ## Updating
 

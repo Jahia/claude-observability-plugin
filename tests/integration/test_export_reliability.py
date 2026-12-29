@@ -93,7 +93,7 @@ def _state(state_dir: Any) -> dict:
 
 @pytest.mark.parametrize("fixture_name", ["tool_turn", "nested_subagents", "workflow_subagents"])
 def test_unconfirmed_export_leaves_state_untouched_and_retry_is_idempotent(
-    hook_module, fixture_transcript_path, seeded_langfuse, isolated_hook_state, fixture_name,
+    hook_module, fixture_transcript_path, seeded_langfuse, isolated_hook_state, fixture_name, monkeypatch,
 ):
     transcript = fixture_transcript_path(fixture_name)
     config = _config(hook_module)
@@ -108,6 +108,8 @@ def test_unconfirmed_export_leaves_state_untouched_and_retry_is_idempotent(
     first_ids = [(o.name, o.id, o.trace_id) for o in seeded_langfuse.observations]
 
     # Firing 2 (a new hook process): same turns re-emitted, export confirmed.
+    # The history option changed in between.
+    monkeypatch.setattr(hook_module, "CAPTURE_HISTORY", True)
     hook_module._SPAN_SEED_OCCURRENCES.clear()
     seeded_langfuse.observations.clear()
     emitted_second = hook_module.emit_new_turns_from_transcript(
@@ -170,10 +172,10 @@ def test_span_seed_ignores_object_reprs(hook_module):
 
     hook_module._SPAN_SEED_OCCURRENCES.clear()
     a = hook_module.build_span_seed(trace_id_hex="a" * 32, parent_span_id_hex=None, name="g",
-                                    as_type="generation", start_ns=1, obs_kwargs={"input": [Media()]})
+                                    as_type="tool", start_ns=1, obs_kwargs={"input": [Media()]})
     hook_module._SPAN_SEED_OCCURRENCES.clear()
     b = hook_module.build_span_seed(trace_id_hex="a" * 32, parent_span_id_hex=None, name="g",
-                                    as_type="generation", start_ns=1, obs_kwargs={"input": [Media()]})
+                                    as_type="tool", start_ns=1, obs_kwargs={"input": [Media()]})
     assert a == b
 
 
@@ -286,37 +288,41 @@ def test_spawn_detached_worker_opt_out(hook_module, monkeypatch):
     assert hook_module.spawn_detached_worker({}) is False
 
 
-@pytest.mark.parametrize("event, no_detach, importers", [
-    ("SessionEnd", "", ["worker"]),
-    ("SessionEnd", "true", ["hook"]),
-    ("Stop", "", ["hook"]),
+@pytest.mark.parametrize("event, options, importers", [
+    ("SessionEnd", {}, ["worker"]),
+    ("SessionEnd", {"CC_LANGFUSE_TRACEPARENT": f"00-{'a' * 32}-{'b' * 16}-01"}, ["worker"]),
+    ("SessionEnd", {"CC_LANGFUSE_NO_DETACH": "true"}, ["hook"]),
+    ("Stop", {}, ["hook"]),
 ])
-def test_only_the_worker_of_a_session_end_imports_the_sdk(tmp_path, event, no_detach, importers):
-    imports = tmp_path / "imports"
+def test_only_the_worker_of_a_session_end_imports_the_sdk(tmp_path, event, options, importers):
+    imports, log = tmp_path / "imports", tmp_path / "state" / "langfuse_hook.log"
     (tmp_path / "langfuse.py").write_text(
         "import os\n"
         f"with open({str(imports)!r}, 'a') as f:\n"
         "    f.write('worker\\n' if os.environ.get('CC_LANGFUSE_DETACHED_WORKER') else 'hook\\n')\n"
-        "raise ImportError('stop here')\n"
+        "Langfuse = propagate_attributes = None\n"
     )
+    (tmp_path / "opentelemetry.py").write_text("trace = None\n")
     env = {
         **os.environ,
         "PYTHONPATH": str(tmp_path),
-        "CC_LANGFUSE_STATE_DIR": str(tmp_path / "state"),
-        "CC_LANGFUSE_NO_DETACH": no_detach,
+        "CC_LANGFUSE_STATE_DIR": str(log.parent),
+        "CC_LANGFUSE_DEBUG": "true",
         "LANGFUSE_PUBLIC_KEY": "pk",
         "LANGFUSE_SECRET_KEY": "sk",
         "LANGFUSE_BASE_URL": "http://127.0.0.1:9",
+        **options,
     }
     hook = Path(__file__).resolve().parents[2] / "hooks" / "langfuse_hook.py"
-    payload = json.dumps({"hook_event_name": event, "session_id": "s", "transcript_path": "t"})
+    payload = json.dumps({"hook_event_name": event, "session_id": "s", "transcript_path": str(tmp_path / "none")})
 
     assert subprocess.run([sys.executable, str(hook)], input=payload, text=True, env=env).returncode == 0
 
     deadline = time.monotonic() + 30
-    while not imports.exists() and time.monotonic() < deadline:
+    end = f"Transcript path does not exist: {tmp_path / 'none'}"
+    while end not in log.read_text() and time.monotonic() < deadline:
         time.sleep(0.05)
-    time.sleep(0.1)
+    assert end in log.read_text()
     assert imports.read_text().split() == importers
 
 

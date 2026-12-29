@@ -18,8 +18,9 @@ duplicate them).
 Usage (dry run by default):
     LANGFUSE_SECRET_KEY=sk-lf-... uv run --script scripts/backfill_missing_turns.py [--days 30] [--apply]
 
-Public key, base URL and user id are read from the environment or, if unset,
-from the langfuse-observability plugin config in ~/.claude/settings.json.
+Public key, base URL, user id and the options of the hook are read from the
+environment or, if unset, from the langfuse-observability plugin config in
+~/.claude/settings.json.
 The live hook's state file is never touched.
 """
 
@@ -164,6 +165,7 @@ def main() -> int:
     if not public_key or not secret_key or not host:
         print("Set LANGFUSE_SECRET_KEY (and LANGFUSE_PUBLIC_KEY and LANGFUSE_BASE_URL if the plugin config lacks them).", file=sys.stderr)
         return 2
+    os.environ.update({f"CLAUDE_PLUGIN_OPTION_{name}": str(value) for name, value in options.items()})
     os.environ.update({"LANGFUSE_PUBLIC_KEY": public_key, "LANGFUSE_SECRET_KEY": secret_key, "LANGFUSE_BASE_URL": host})
     if user_id:
         os.environ["LANGFUSE_USER_ID"] = user_id

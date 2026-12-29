@@ -61,6 +61,10 @@ def test_neither_set_yields_empty_string(hook_module: Any, monkeypatch):
     assert hook_module._opt("LANGFUSE_PUBLIC_KEY") == ""
 
 
+def test_the_history_is_off_by_default(hook_module: Any):
+    assert hook_module.CAPTURE_HISTORY is False
+
+
 # ----------------- source tier beats spelling -----------------
 
 def test_repo_cc_alias_beats_wizard_value(hook_module: Any, monkeypatch):

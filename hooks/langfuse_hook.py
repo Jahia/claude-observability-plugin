@@ -436,7 +436,7 @@ def hand_over_session_end(payload: Dict[str, Any]) -> bool:
     return (
         is_session_end_hook_payload(payload)
         and os.environ.get(DETACHED_WORKER_ENV) != "1"
-        and get_langfuse_config() is not None
+        and not _missing_langfuse_keys()
         and spawn_detached_worker(payload)
     )
 
@@ -506,7 +506,7 @@ _SPAN_ID_SEED: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
 # order is transcript order, so a retry from the same state reproduces it.
 _SPAN_SEED_OCCURRENCES: Dict[str, int] = {}
 # Metadata fields that identify an observation (stable across firings).
-_IDENTITY_METADATA_KEYS = ("tool_id", "agent_id")
+_IDENTITY_METADATA_KEYS = ("tool_id", "agent_id", "assistant_index")
 
 
 def span_id_from_seed(seed: str) -> int:
@@ -545,7 +545,8 @@ def build_span_seed(*, trace_id_hex: Optional[str], parent_span_id_hex: Optional
         name,
         as_type,
         str(start_ns),
-        _stable_digest(obs_kwargs.get("input")),
+        # The input of a generation depends on CC_LANGFUSE_CAPTURE_HISTORY.
+        _stable_digest(None if as_type == "generation" else obs_kwargs.get("input")),
         _stable_digest(identity),
     ])
     occurrence = _SPAN_SEED_OCCURRENCES.get(base, 0)
@@ -686,9 +687,10 @@ def build_recording_span_exporter(config: "LangfuseConfig") -> Optional[Any]:
 
     class RecordingSpanExporter(SpanExporter):
         def export(self, spans):  # type: ignore[override]
-            # Generation inputs carry the conversation so far, so one late
-            # turn can serialize to tens of MB; a default 512-span batch then
-            # exceeds the exporter's request limit and is dropped whole.
+            # With CC_LANGFUSE_CAPTURE_HISTORY=true, generation inputs carry the
+            # conversation so far, so one late turn can serialize to tens of MB;
+            # a default 512-span batch then exceeds the exporter's request limit
+            # and is dropped whole.
             # Split into requests of at most MAX_REQUEST_BYTES.
             chunks, oversized = split_into_requests(spans, span_size, MAX_REQUEST_BYTES, HARD_REQUEST_LIMIT_BYTES)
             for span, size in oversized:
@@ -2604,12 +2606,12 @@ def get_trace_tags(
 # ---- Generation payloads ----
 def build_generation_input(
     assistant_index: int,
-    user_text: str,
+    user_content: Any,
     previous_tool_results: List[Dict[str, Any]],
     ready_async_tool_results: List[Dict[str, Any]],
 ) -> Any:
     if assistant_index == 0:
-        return {"role": "user", "content": user_text}
+        return {"role": "user", "content": user_content}
     # Both feed the next generation's context: results from the previous tool
     # batch AND async agent results that became ready since.
     tool_results = list(previous_tool_results)
@@ -3167,7 +3169,7 @@ def update_pending_subagent_display_start_after_launch_response(
 def build_generation_kwargs(
     assistant_index: int,
     assistant_message: Dict[str, Any],
-    user_text: str,
+    user_content: Any,
     previous_tool_results: List[Dict[str, Any]],
     ready_async_tool_results: List[Dict[str, Any]],
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -3182,7 +3184,7 @@ def build_generation_kwargs(
         model=get_model(assistant_message),
         input=build_generation_input(
             assistant_index,
-            user_text,
+            user_content,
             previous_tool_results,
             ready_async_tool_results,
         ),
@@ -3240,15 +3242,13 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
     generation. CC_LANGFUSE_CAPTURE_HISTORY=false, the default, selects it too.
     """
     cursor = cursor if cursor is not None else fresh_cursor()
-    user_text, _ = truncate_text(extract_text_from_content(get_content_from_row(turn.user_msg)))
+    # Same shape as in build_turn_history_messages, so this turn sees its
+    # own images the way later turns see them in the history.
+    user_content = build_user_history_content(turn.user_msg)
     history_messages: Optional[List[Dict[str, Any]]] = None
     if CAPTURE_HISTORY and history_prefix is not None:
         history_messages = list(history_prefix)
-        # Same shape as in build_turn_history_messages, so this turn sees its
-        # own images the way later turns see them in the history.
-        history_messages.append(
-            {"role": "user", "content": build_user_history_content(turn.user_msg)}
-        )
+        history_messages.append({"role": "user", "content": user_content})
     previous_timestamp = start_timestamp
     previous_tool_results: List[Dict[str, Any]] = []
     pending_async_tool_results: List[Dict[str, Any]] = []
@@ -3297,7 +3297,7 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
         generation_kwargs, tool_uses = build_generation_kwargs(
             assistant_index,
             assistant_message,
-            user_text,
+            user_content,
             previous_tool_results,
             ready_async_tool_results,
         )
@@ -3522,7 +3522,8 @@ def emit_subagent_observations(langfuse: Langfuse, parent_otel_span: Any,
             subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
             history_prefix=list(subagent_history),
         )
-        subagent_history.extend(build_turn_history_messages(turn))
+        if CAPTURE_HISTORY:
+            subagent_history.extend(build_turn_history_messages(turn))
         latest_end_timestamp = _get_latest_timestamp(latest_end_timestamp, latest_turn_timestamp)
         if latest_turn_timestamp is not None:
             previous_start_timestamp = latest_turn_timestamp
@@ -3692,7 +3693,8 @@ def open_turn_root_span(langfuse: Langfuse, session_id: str, turn_num: int, turn
     """
     _, user_text_meta = truncate_text(extract_text_from_content(get_content_from_row(turn.user_msg)))
     # The root keeps this turn's question only, so the trace list stays
-    # scannable; the conversation history lives on the LLM call inputs.
+    # scannable; with CC_LANGFUSE_CAPTURE_HISTORY=true, the conversation
+    # history lives on the LLM call inputs.
     root_input = {"role": "user", "content": build_user_history_content(turn.user_msg)}
     trace_metadata = build_trace_metadata(session_id, turn_num, turn, transcript_path, user_text_meta)
     if parent_context is not None:
