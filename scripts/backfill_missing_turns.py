@@ -162,11 +162,13 @@ def main() -> int:
     secret_key = resolve("LANGFUSE_SECRET_KEY", options)
     host = resolve("LANGFUSE_BASE_URL", options)
     user_id = resolve("LANGFUSE_USER_ID", options) or None
-    if not public_key or not secret_key or not host:
-        print("Set LANGFUSE_SECRET_KEY (and LANGFUSE_PUBLIC_KEY and LANGFUSE_BASE_URL if the plugin config lacks them).", file=sys.stderr)
+    required = {"LANGFUSE_PUBLIC_KEY": public_key, "LANGFUSE_SECRET_KEY": secret_key, "LANGFUSE_BASE_URL": host}
+    missing = [name for name, value in required.items() if not value]
+    if missing:
+        print(f"Set {', '.join(missing)} in the environment.", file=sys.stderr)
         return 2
     os.environ.update({f"CLAUDE_PLUGIN_OPTION_{name}": str(value) for name, value in options.items()})
-    os.environ.update({"LANGFUSE_PUBLIC_KEY": public_key, "LANGFUSE_SECRET_KEY": secret_key, "LANGFUSE_BASE_URL": host})
+    os.environ.update(required)
     if user_id:
         os.environ["LANGFUSE_USER_ID"] = user_id
     print(f"Langfuse {host} | user_id={user_id or '(none)'} | {'APPLY' if args.apply else 'dry run'}")

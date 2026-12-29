@@ -35,3 +35,10 @@ def test_the_hook_of_the_script_takes_the_options_of_the_plugin(backfill, monkey
 
     assert backfill.main() == 0
     assert sys.modules["langfuse_hook_backfill"].CAPTURE_HISTORY is True
+
+
+def test_the_script_names_the_missing_value_and_stops(backfill, monkeypatch, capsys):
+    monkeypatch.setattr(backfill, "plugin_options", lambda: {**OPTIONS, "LANGFUSE_BASE_URL": ""})
+
+    assert backfill.main() == 2
+    assert capsys.readouterr().err == "Set LANGFUSE_BASE_URL in the environment.\n"
