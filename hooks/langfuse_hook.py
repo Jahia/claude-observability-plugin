@@ -366,7 +366,7 @@ def info(msg: str) -> None:
             pass
 
 
-# ----------------- SessionEnd hand-over -----------------
+# ----------------- Hook payload and SessionEnd hand-over -----------------
 def read_hook_payload() -> Dict[str, Any]:
     """
     Claude Code hooks pass a JSON payload on stdin.
@@ -427,23 +427,16 @@ def spawn_detached_worker(payload: Dict[str, Any]) -> bool:
         info(f"could not start detached SessionEnd worker ({type(e).__name__}: {e}); running inline")
         return False
 
-def hand_over_session_end(payload: Dict[str, Any]) -> bool:
-    """Give the work of a SessionEnd to a detached worker, and say if the caller can exit.
-
-    Claude Code gives all the SessionEnd hooks 1.5 s, which the import of the SDK
-    alone can take, so this runs before it.
-    """
-    return (
-        is_session_end_hook_payload(payload)
-        and os.environ.get(DETACHED_WORKER_ENV) != "1"
-        and not _missing_langfuse_keys()
-        and spawn_detached_worker(payload)
-    )
-
-_payload: Optional[Dict[str, Any]] = None
+# SessionEnd hooks share 1.5 s by default, and the SDK import alone can take longer.
 if __name__ == "__main__":
     _payload = read_hook_payload()
-    if hand_over_session_end(_payload):
+    if (
+        is_session_end_hook_payload(_payload)
+        and os.environ.get(DETACHED_WORKER_ENV) != "1"
+        and not _missing_langfuse_keys()
+        and spawn_detached_worker(_payload)
+    ):
+        debug(f"SessionEnd handed to detached worker (session={_payload.get('session_id')})")
         sys.exit(0)
 
 

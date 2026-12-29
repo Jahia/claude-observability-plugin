@@ -324,6 +324,7 @@ def test_only_the_worker_of_a_session_end_imports_the_sdk(tmp_path, event, optio
         time.sleep(0.05)
     assert end in log.read_text()
     assert imports.read_text().split() == importers
+    assert ("SessionEnd handed to detached worker (session=s)" in log.read_text()) == (importers == ["worker"])
 
 
 def test_a_session_end_whose_export_is_not_confirmed_stays_open_for_the_next_run(
