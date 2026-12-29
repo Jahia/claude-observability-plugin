@@ -310,6 +310,11 @@ def test_a_quoted_value_with_the_other_quote_is_redacted(quote: str, other: str,
     assert redacted.count("make deploy") == 1
 
 
+def test_the_first_word_after_a_quote_that_never_closes_is_redacted() -> None:
+    secret = j("AbCdEfGhIj", "KlMnOpQrSt")
+    assert_clean(sr.redact_text(f'token="{secret} expired')[0], secret)
+
+
 @pytest.mark.parametrize("depth", [0, 1, 2])
 @pytest.mark.parametrize("quote, other", [('"', "'"), ("'", '"')])
 def test_each_combination_of_a_quoted_value_is_redacted(quote: str, other: str, depth: int) -> None:
@@ -469,6 +474,15 @@ def test_multiple_secrets_in_one_value() -> None:
     assert hits == Counter(aws_access_key_id=2, github_token=1)
     for secret in FAKES.values():
         assert secret not in redacted
+
+
+@pytest.mark.parametrize("sign", ["=", ": ", " = "])
+def test_a_long_run_of_backslashes_is_scanned_quickly(sign: str) -> None:
+    import time
+
+    start = time.process_time()
+    sr.redact_text(f'token{sign}"' + "\\" * 30_000)
+    assert time.process_time() - start < 1.0
 
 
 def test_large_attribute_is_scanned_quickly() -> None:

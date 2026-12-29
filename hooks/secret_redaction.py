@@ -211,9 +211,9 @@ def _is_code(text: str, match: "re.Match[str]", value: str, start: int, quoted: 
         return False
     if match.group("name")[:5].lower() == "token" and not _STRONG_NAME.search(name):
         # Source code often names a variable `token`, so one of its words must look random.
-        words = [word for word in re.split(r"\s|\\+[nrt]", value) if word]
-        alone = quoted and len(words) == 1
-        if not any(len(word) >= 16 and (alone or re.search(r"\d", word)) for word in words):
+        # The first word after a quote needs no digit.
+        words = re.split(r"\s+|(?<!\\)\\+[nrt]", value.strip())
+        if not any(len(word) >= 16 and (quoted and word is words[0] or re.search(r"\d", word)) for word in words):
             return True
     if quoted:
         return False
