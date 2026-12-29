@@ -160,8 +160,7 @@ _STRONG_NAME = re.compile(_SECRET_KEY_NAMES, re.IGNORECASE)
 _BARE_VALUE = re.compile(r"[^\s\"'\\,;)}\]]{8,}")
 _QUOTE_RUN = re.compile(r"(?<!\\)(?:(\\*)([\"'])|(\\+)[nr])|\n")
 _MIN_VALUE = 8
-_MAX_QUOTED = 4096
-# The start of a value is enough to tell source code from a secret.
+# The start of a bare value is enough to tell source code from a secret.
 _MAX_JUDGED = 512
 # What follows a quote that ends a JSON string.
 _SPACE = r"(?:\s|\\+[nrt])*"
@@ -177,9 +176,8 @@ def _value_end(text: str, start: int, opening: str) -> int:
     tells a closing quote from an escaped one and from the end of an outer string.
     """
     depth, quote = len(opening) - 1, opening[-1]
-    limit = start + _MAX_QUOTED
     line_end = None
-    for run in _QUOTE_RUN.finditer(text, start, limit):
+    for run in _QUOTE_RUN.finditer(text, start):
         if run.group(2) is None:
             # A line break inside the outer string, or a real one.
             if run.group(3) is None or len(run.group(3)) * 2 == depth + 1:
@@ -192,11 +190,7 @@ def _value_end(text: str, start: int, opening: str) -> int:
                 return run.start() + extra
         elif quote == "'" and _STRING_END.match(text, run.end()):
             return run.start()
-    if line_end is not None:
-        return line_end
-    # A value longer than the limit goes on to the end of its last word.
-    rest = _BARE_VALUE.match(text, limit)
-    return rest.end() if rest else min(len(text), limit)
+    return len(text) if line_end is None else line_end
 
 
 def _closes_a_string(text: str, match: "re.Match[str]") -> bool:
@@ -216,16 +210,17 @@ def _is_code(text: str, match: "re.Match[str]", value: str, start: int, quoted: 
     if in_environment:
         return False
     if match.group("name")[:5].lower() == "token" and not _STRONG_NAME.search(name):
-        # Source code often names a variable `token`, so its value must look random.
-        word = value.strip()
-        if len(word) < 16 or re.search(r"\s", word) or not (quoted or re.search(r"\d", word)):
+        # Source code often names a variable `token`, so one of its words must look random.
+        words = [word for word in re.split(r"\s|\\+[nrt]", value) if word]
+        alone = quoted and len(words) == 1
+        if not any(len(word) >= 16 and (alone or re.search(r"\d", word)) for word in words):
             return True
     if quoted:
         return False
     if value == name or _CODE_PATH.fullmatch(value):
         return True
     spaced = re.fullmatch(r"[ \t]+=[ \t]+", match.group("sep")) is not None
-    return spaced and _CODE_CALL.match(text, start, start + _MAX_QUOTED) is not None
+    return spaced and _CODE_CALL.match(text, start, start + _MAX_JUDGED) is not None
 
 
 def _redact_assignments(text: str, hits: Counter) -> str:
@@ -239,14 +234,14 @@ def _redact_assignments(text: str, hits: Counter) -> str:
         resume = match.end("sep")
         start, opening = match.end(), match.group("q")
         if opening and not _closes_a_string(text, match):
-            end = _value_end(text, start, opening)
+            end = judged_end = _value_end(text, start, opening)
         else:
             # Two bare values that overlap have the same end, so the text is read once.
             if start >= bare_end:
                 bare = _BARE_VALUE.match(text, start)
                 bare_end = bare.end() if bare else start
-            end = bare_end
-        value = text[start:min(end, start + _MAX_JUDGED)]
+            end, judged_end = bare_end, min(bare_end, start + _MAX_JUDGED)
+        value = text[start:judged_end]
         if (
             len(value) >= _MIN_VALUE
             and not _PLACEHOLDER_VALUE.match(value)

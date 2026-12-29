@@ -7,6 +7,7 @@ never contains a literal that secret scanners or push protection would flag.
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 from collections import Counter
 from dataclasses import dataclass, field
@@ -309,6 +310,27 @@ def test_a_quoted_value_with_the_other_quote_is_redacted(quote: str, other: str,
     assert redacted.count("make deploy") == 1
 
 
+@pytest.mark.parametrize("depth", [0, 1, 2])
+@pytest.mark.parametrize("quote, other", [('"', "'"), ("'", '"')])
+def test_each_combination_of_a_quoted_value_is_redacted(quote: str, other: str, depth: int) -> None:
+    first, second = j("q7ZrT9wX", "kL2mP4sV"), j("h5GtY6uJ", "1iKo9pLz")
+    names = ["password", "DB_PASSWORD", "VAULT_TOKEN", "token", "SECRET_KEY_FOR_THE_PAYMENT_GATEWAY_PROD"]
+    befores = ["", "export ", 'grep "x" f; ', "it's ", "A=\n"]
+    afters = ["", " done", "\nNEXT=1", '; echo "done"', " # it's done"]
+    between = [" ", ",", ";", ")", "}", "]", ":", "=", "\\", "\n", "\t", "&password=", other, f"{other},", f"{other}:", f"{other}}}"]
+    values = [first + part + second for part in between]
+    values += [lead + first for lead in [" ", ",", ", ", ")", "}", "]", ";", ":", "\n", "w0rd " * 1000, "w0rd\n" * 1000]]
+    in_clear = []
+    for name, sign, before, after, value in itertools.product(names, ["=", ": ", " = "], befores, afters, values):
+        text = f"{before}{name}{sign}{quote}{value}{quote}{after}"
+        for _ in range(depth):
+            text = json.dumps(text)
+        redacted, _ = sr.redact_attribute_value(text)
+        if first in redacted or second in redacted or redacted == sr.INVALID_JSON_MARKER:
+            in_clear.append((name, sign, before, after, value[:24]))
+    assert in_clear == []
+
+
 @pytest.mark.parametrize("payload", [
     {"a": "secret='", "n": ["it's"]}, {"pattern": "export DB_PASSWORD=", "path": "src"}, [{"p": "a secret="}, "b"], ["password=", 123456789, "x"], {"password": "a\\", "after": "it's kept"},
 ])
@@ -461,7 +483,7 @@ def test_large_attribute_is_scanned_quickly() -> None:
 
 
 @pytest.mark.parametrize("unit", [
-    "token=", "SECRET_", "password=\"", "password='a ", "token=abcdefgh ", "secret = f(", "secret:\\", "secret: \n",
+    "token=", "SECRET_", "password=\"", "password='a ", "token=abcdefgh ", "secret = f(", "secret:\\", "secret: \n", "password=\\\"password=\" ", "token='a1 \"",
     "password='a\" ", "password='\\n\"\\n", 'secret="} ', "password='a\", ", "secret=\" ",
 ])
 def test_a_repeated_pattern_is_scanned_quickly(unit: str) -> None:
