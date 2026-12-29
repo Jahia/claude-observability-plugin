@@ -149,7 +149,9 @@ def _replacer(rule_id: str, hits: Counter) -> Callable[["re.Match[str]"], str]:
     def replace(match: "re.Match[str]") -> str:
         if "v" in match.re.groupindex and match.group("v") is not None:
             value = match.group("v")
-            if _PLACEHOLDER_VALUE.match(value) or _REFERENCE_VALUE.fullmatch(value):
+            # A reference to a variable stands in an assignment, never in a URL.
+            is_reference = rule_id == "credential_assignment" and _REFERENCE_VALUE.fullmatch(value)
+            if is_reference or _PLACEHOLDER_VALUE.match(value):
                 return match.group(0)
             hits[rule_id] += 1
             start = match.start("v") - match.start(0)

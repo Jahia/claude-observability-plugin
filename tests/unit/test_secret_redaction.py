@@ -105,6 +105,13 @@ def test_url_credentials_keep_user_and_host() -> None:
     assert hits["url_credentials"] == 1
 
 
+def test_a_url_password_that_contains_a_credential_word_is_redacted() -> None:
+    value = j("jahia", "password", "12")
+    redacted, hits = sr.redact_text(f"https://root:{value}@db.internal/")
+    assert_clean(redacted, value)
+    assert hits["url_credentials"] == 1
+
+
 SESSION_TOKEN = j("IQoJb3JpZ2luX2Vj", "EXAMPLE", B62[:40], "%2F", B62[:20], "%3D")
 SIGNATURE = HEX64
 CREDENTIAL = j("AS", "IAQ7Z3EXAMPLE4R2LM", "%2F20261119%2Fus-east-1%2Fs3%2Faws4_request")
