@@ -23,7 +23,7 @@
     "LANGFUSE_BASE_URL": {
       "type": "string",
       "title": "Langfuse Base URL",
-      "description": "Langfuse host. Use https://us.cloud.langfuse.com for US, https://cloud.langfuse.com for EU, or your self-hosted URL. The plugin sends nothing until this value or the LANGFUSE_BASE_URL environment variable is set."
+      "description": "Langfuse host. Use https://us.cloud.langfuse.com for US, https://cloud.langfuse.com for EU, or your self-hosted URL. The plugin sends nothing until a host is set, here or in the environment."
     },
     "LANGFUSE_USER_ID": {
       "type": "string",
