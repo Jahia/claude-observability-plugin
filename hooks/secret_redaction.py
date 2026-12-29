@@ -44,12 +44,19 @@ INVALID_JSON_MARKER = "[REDACTED:unparseable_after_redaction]"
 SUMMARY_ATTRIBUTE = "langfuse.observation.metadata.secret_redactions"
 
 # Credential-shaped key names whose assigned value is redacted, e.g.
-# `password=...`, `"client_secret": "..."`, `TOKEN_SECRET: ...`.
-_SECRET_KEY_NAMES = (
-    r"pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|consumer[_-]?secret"
+# `password=...`, `"client_secret": "..."`, `TOKEN_SECRET: ...`. A long name also
+# counts at the end of a word, as in `PGPASSWORD`. A short one does not, because
+# `bypass` and `OLDPWD` are no credentials.
+_LONG_KEY_NAMES = (
+    r"pass(?:word|wd|phrase)|secret|client[_-]?secret|consumer[_-]?secret"
     r"|token[_-]?secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token"
     r"|refresh[_-]?token|private[_-]?key|secret[_-]?key|session[_-]?token"
 )
+_SECRET_KEY_NAMES = r"pass|pwd|" + _LONG_KEY_NAMES
+
+# The end of a name and the start of its value. Each level of nested JSON adds
+# backslashes before a quote.
+_ASSIGN = r"\\*[\"']?\s*[:=]\s*\\*[\"']?"
 
 # Values that are placeholders, not secrets. Checked against the captured value
 # only, which can stop before a closing bracket. A first character is not enough:
@@ -64,7 +71,7 @@ _PLACEHOLDER_VALUE = re.compile(
 # names a credential, as in `secret_key=secret_key` or `api_key=settings.API_KEY`.
 # Matched whole, case-insensitively, on an unquoted value of an assignment.
 _REFERENCE_VALUE = re.compile(
-    r"(?:[a-z_][a-z0-9_]*\.)*_*(?:[a-z]+_+)*(?:" + _SECRET_KEY_NAMES + r")(?:_+[a-z]+)*",
+    r"(?:[a-z_][a-z0-9_]*\.)*_*(?:[a-z]+_+)*(?-i:[a-z][a-z0-9]*(?=[A-Z]))?(?:" + _SECRET_KEY_NAMES + r")(?:_+[a-z]+)*",
     re.IGNORECASE,
 )
 
@@ -84,7 +91,7 @@ _RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         # role until it expires, so the URL is a live credential.
         "aws_presigned_url",
         r"(?i:(?:[?&]|\\u0026)X-Amz-(?:Security-Token|Signature|Credential)="
-        r"|\bx-amz-security-token\\?[\"']?\s*:\s*\\?[\"']?)"
+        r"|\bx-amz-security-token" + _ASSIGN + r")"
         r"(?P<v>[^&\s\"'\\<>]{8,})",
         ("x-amz-",),
     ),
@@ -92,7 +99,7 @@ _RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     (
         "aws_secret_access_key",
         r"(?i:aws_?secret_?access_?key|aws_?secret_?key|secret_?access_?key)"
-        r"\\?[\"']?\s*[:=]\s*\\?[\"']?(?P<v>[A-Za-z0-9/+]{40})(?![A-Za-z0-9/+])",
+        + _ASSIGN + r"(?P<v>[A-Za-z0-9/+]{40})(?![A-Za-z0-9/+])",
         ("secret",),
     ),
     ("github_token", r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255})\b", ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_")),
@@ -110,7 +117,7 @@ _RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", ("eyj",)),
     (
         "url_credentials",
-        r"(?<=://)[^/\s:@\"'\\]+:(?P<v>[^@\s/\"'\\]{3,})(?=@)",
+        r"(?<=://)[^/\s:@\"'\\]*:(?P<v>[^@\s/\"'\\]{3,})(?=@)",
         ("://",),
     ),
     ("bearer_token", r"(?i:\bbearer)\s+(?P<v>[A-Za-z0-9._~+/=-]{20,})", ("bearer",)),
@@ -123,9 +130,17 @@ _RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ),
     (
         "credential_assignment",
-        r"(?i:\b(?:" + _SECRET_KEY_NAMES + r"))\\?[\"']?\s*[:=]\s*\\?[\"']?"
-        r"(?P<v>[^\s\"'\\,;)}\]]{8,})",
+        r"(?i:(?:\b(?:pass|pwd)|" + _LONG_KEY_NAMES + r")(?:_base|_?\d+)?)" + _ASSIGN
+        + r"(?P<v>[^\s\"'\\,;)}\]]{8,})",
         ("pass", "pwd", "secret", "key", "token"),
+    ),
+    (
+        # Source code often names a variable `token`, so the value must also look
+        # like a secret: 16 characters or more, with a digit in the first 64.
+        "token_assignment",
+        r"(?i:token(?:_?\d+)?)" + _ASSIGN
+        + r"(?P<v>(?=[^\s\"'\\,;)}\]]{0,63}\d)[^\s\"'\\,;)}\]]{16,})",
+        ("token",),
     ),
 )
 

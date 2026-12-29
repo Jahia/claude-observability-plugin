@@ -179,6 +179,45 @@ def test_a_prefixed_variable_name_is_a_credential_assignment() -> None:
     assert hits["credential_assignment"] == 1
 
 
+@pytest.mark.parametrize("name", [
+    "PGPASSWORD", "dbPassword", "spring.datasource.password", "SECRET_KEY_BASE", "API_KEY_2", "VAULT_TOKEN", "token",
+])
+def test_a_credential_word_inside_a_longer_name_is_redacted(name: str) -> None:
+    secret = j("q7ZrT9wX", "kL2mP4sV")
+    assert_clean(sr.redact_text(f"{name}={secret}")[0], secret)
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+@pytest.mark.parametrize("text", ['{{"password": "{}"}}', 'DB_PASSWORD="{}"', '{{"token": "{}"}}'])
+def test_an_assignment_in_nested_json_is_redacted(text: str, depth: int) -> None:
+    secret = j("q7ZrT9wX", "kL2mP4sV")
+    value = text.format(secret)
+    for _ in range(depth):
+        value = json.dumps(value)
+    redacted, _ = sr.redact_attribute_value(value)
+    assert secret not in redacted
+    json.loads(redacted)
+
+
+def test_a_url_password_without_a_user_is_redacted() -> None:
+    secret = j("q7Zr", "T9wX")
+    assert_clean(sr.redact_text(f"redis://:{secret}@db.internal:6379/0")[0], secret)
+
+
+@pytest.mark.parametrize("text", [
+    "max_tokens=1234567890123456",
+    '"cache_read_input_tokens": 1234567890123456',
+    "token: Optional[str] = None",
+    "token = parser.next_token()",
+    "bypass=/usr/local/bin/tool",
+    "OLDPWD=/Users/someone/project",
+    "dbPassword = config.dbPassword",
+    "ssh://git@github.com/org/repo.git",
+])
+def test_a_name_or_a_value_that_is_no_credential_is_kept(text: str) -> None:
+    assert sr.redact_text(text) == (text, Counter())
+
+
 def test_bare_hex_without_a_credential_label_is_kept() -> None:
     commit = HEX64
     redacted, hits = sr.redact_text(f"sha256:{commit}")
@@ -290,6 +329,14 @@ def test_large_attribute_is_scanned_quickly() -> None:
     redacted, hits = sr.redact_text(text)
     assert time.process_time() - start < 5.0
     assert hits["github_token"] == 1
+
+
+def test_a_repeated_key_name_is_scanned_quickly() -> None:
+    import time
+
+    start = time.process_time()
+    sr.redact_text("token=" * 100_000)
+    assert time.process_time() - start < 5.0
 
 
 # ---- mask_otel_spans adapter ----
