@@ -43,20 +43,17 @@ INVALID_JSON_MARKER = "[REDACTED:unparseable_after_redaction]"
 # metadata.` prefix makes it show up as observation metadata in Langfuse.
 SUMMARY_ATTRIBUTE = "langfuse.observation.metadata.secret_redactions"
 
-# Credential-shaped key names whose assigned value is redacted, e.g.
-# `password=...`, `"client_secret": "..."`, `TOKEN_SECRET: ...`. A long name also
-# counts at the end of a word, as in `PGPASSWORD`. A short one does not, because
-# `bypass` and `OLDPWD` are no credentials.
-_LONG_KEY_NAMES = (
+# Credential-shaped names, e.g. `password`, `client_secret`. Each one also counts
+# at the end of a longer word, as in `PGPASSWORD`.
+_SECRET_KEY_NAMES = (
     r"pass(?:word|wd|phrase)|secret|client[_-]?secret|consumer[_-]?secret"
-    r"|token[_-]?secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token"
+    r"|token[_-]?secret|api[_-]?key|access[_-]?token|auth[_-]?token"
     r"|refresh[_-]?token|private[_-]?key|secret[_-]?key|session[_-]?token"
+    r"|secret[_-]?access[_-]?key"
 )
-_SECRET_KEY_NAMES = r"pass|pwd|" + _LONG_KEY_NAMES
 
-# The end of a name and the start of its value. Each level of nested JSON adds
-# backslashes before a quote.
-_ASSIGN = r"\\*[\"']?\s*[:=]\s*\\*[\"']?"
+# The end of a name and the start of its value. Nested JSON adds backslashes before a quote.
+_ASSIGN = r"(?:\\*[\"'])?[ \t]*[:=][ \t]*(?:\\*[\"'])?"
 
 # Values that are placeholders, not secrets. Checked against the captured value
 # only, which can stop before a closing bracket. A first character is not enough:
@@ -67,16 +64,17 @@ _PLACEHOLDER_VALUE = re.compile(
     re.IGNORECASE,
 )
 
-# Values that are code, not secrets: an identifier or attribute path that itself
-# names a credential, as in `secret_key=secret_key` or `api_key=settings.API_KEY`.
-# Matched whole, case-insensitively, on an unquoted value of an assignment. A
-# camelCase name needs a path before it, as in `config.dbPassword`, because a
-# password can read `summerPassword`.
-_REFERENCE_VALUE = re.compile(
-    r"(?:[a-z_][a-z0-9_]*\.)*_*(?:[a-z]+_+)*(?:" + _SECRET_KEY_NAMES + r")(?:_+[a-z]+)*"
-    r"|(?:[a-z_][a-z0-9_]*\.)+(?-i:[a-z][a-zA-Z]*(?=[A-Z]))(?:" + _LONG_KEY_NAMES + r")",
-    re.IGNORECASE,
+# An attribute path of source code, as in `api_key=settings.API_KEY`.
+_CODE_PATH = re.compile(
+    r"(?:self|this|cls|config|cfg|conf|settings|options|opts|args|env|os|process|props|params|request|req|ctx|context)"
+    r"(?:\.[A-Za-z_]\w*)+"
 )
+
+# The start of a name, after a JSON escape or a terminal code that touches it.
+_NAME_START = re.compile(r"(?:\\[bfnrt]|\\u[0-9a-fA-F]{4}|\[[0-9;]*[A-Za-z])?(\w*)$")
+
+# A call or an index of source code, as in `secrets.token_urlsafe(32)`.
+_CODE_CALL = re.compile(r"[A-Za-z_][\w.]*[(\[]")
 
 # (rule id, pattern, triggers). A pattern with a group named `v` redacts only
 # that group; otherwise the whole match is redacted. Triggers are lower-case
@@ -132,18 +130,13 @@ _RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         ("netsuite", "token", "consumer"),
     ),
     (
+        # `v` runs to the closing quote of its own JSON level, or to the end of a bare word.
         "credential_assignment",
-        r"(?i:(?:\b(?:pass|pwd)|" + _LONG_KEY_NAMES + r")(?:_base|_?\d+)?)" + _ASSIGN
-        + r"(?P<v>[^\s\"'\\,;)}\]]{8,})",
+        r"(?P<name>(?i:\b(?:pass|pwd)|" + _SECRET_KEY_NAMES + r"|token)"
+        r"(?:(?i:_base)|_?\d+|(?:_(?!(?:FILE|PATH|URL|URI|NAME|ID|TYPE)\b)[A-Z0-9]+)+)?)"
+        r"(?P<sep>(?P<kq>\\*[\"'])?[ \t]*[:=][ \t]*)(?P<q>\\*[\"'])?"
+        r"(?P<v>(?(q)(?:(?!(?<!\\)(?P=q)).){8,4096}(?=(?P=q))|(?!))|[^\s\"'\\,;)}\]]{8,})",
         ("pass", "pwd", "secret", "key", "token"),
-    ),
-    (
-        # Source code often names a variable `token`, so the value must also look
-        # like a secret: 16 characters or more, with a digit in the first 64.
-        "token_assignment",
-        r"(?i:token(?:_?\d+)?)" + _ASSIGN
-        + r"(?P<v>(?=[^\s\"'\\,;)}\]]{0,63}\d)[^\s\"'\\,;)}\]]{16,})",
-        ("token",),
     ),
 )
 
@@ -163,28 +156,44 @@ _COMPILED: Tuple[Tuple[str, "re.Pattern[str]", Tuple[str, ...]], ...] = tuple(
 )
 
 
+def _is_code(match: "re.Match[str]") -> bool:
+    """Tell whether the bare value of an assignment is source code, not a secret."""
+    value, separator = match.group("v"), match.group("sep")
+    before = _NAME_START.search(match.string[max(0, match.start() - 64):match.start()])
+    name = (before.group(1) if before else "") + match.group("name")
+    in_environment = separator == "=" and name == name.upper()
+    if match.group("name").lower().startswith("token") and "secret" not in name.lower() and not in_environment:
+        # Source code often names a variable `token`, so its value must look random.
+        random = len(value) >= 16 and not re.search(r"\s", value)
+        if not random or not (match.group("q") or re.search(r"\d", value)):
+            return True
+    if match.group("q") or in_environment:
+        return False
+    spaced = re.fullmatch(r"\s+=\s+", separator) is not None
+    return (
+        value == name
+        or _CODE_PATH.fullmatch(value) is not None
+        or (spaced and _CODE_CALL.match(value) is not None)
+    )
+
+
 def _replacer(rule_id: str, hits: Counter) -> Callable[["re.Match[str]"], str]:
     marker = REDACTION_MARKER.format(rule=rule_id)
 
     def replace(match: "re.Match[str]") -> str:
-        if "v" in match.re.groupindex and match.group("v") is not None:
-            value = match.group("v")
-            # A reference to a variable stands unquoted in an assignment of source code,
-            # never in a URL or in an environment assignment such as `DB_PASSWORD=value`.
-            before = match.string[match.start(0):match.start("v")]
-            literal = before[-1] in "\"'" or re.fullmatch(r"[A-Z0-9_]+=", before)
-            is_reference = (
-                rule_id == "credential_assignment" and not literal and _REFERENCE_VALUE.fullmatch(value)
-            )
-            if is_reference or _PLACEHOLDER_VALUE.match(value):
-                return match.group(0)
+        groups = match.re.groupindex
+        if "v" not in groups:
             hits[rule_id] += 1
-            start = match.start("v") - match.start(0)
-            end = match.end("v") - match.start(0)
-            whole = match.group(0)
-            return whole[:start] + marker + whole[end:]
+            return marker
+        is_assignment = "name" in groups
+        if _PLACEHOLDER_VALUE.match(match.group("v")) or (is_assignment and _is_code(match)):
+            return match.group(0)
         hits[rule_id] += 1
-        return marker
+        start, end = match.start("v") - match.start(), match.end("v") - match.start()
+        # A bare JSON value, such as a number, needs quotes around the marker.
+        quote = match.group("kq") or "" if is_assignment and not match.group("q") else ""
+        whole = match.group(0)
+        return whole[:start] + quote + marker + quote + whole[end:]
 
     return replace
 

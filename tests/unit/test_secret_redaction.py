@@ -179,30 +179,82 @@ def test_a_prefixed_variable_name_is_a_credential_assignment() -> None:
     assert hits["credential_assignment"] == 1
 
 
+RANDOM = j("q7ZrT9wX", "kL2mP4sV")
+
+
 @pytest.mark.parametrize("name", [
-    "PGPASSWORD", "dbPassword", "spring.datasource.password", "SECRET_KEY_BASE", "API_KEY_2", "VAULT_TOKEN", "token",
+    "PGPASSWORD", "dbPassword", "spring.datasource.password", "SECRET_KEY_BASE", "API_KEY_2", "DB_PASSWORD_PROD",
+    "AWS_SECRET_ACCESS_KEY", "VAULT_TOKEN", "TOKEN_2", "token",
 ])
-def test_a_credential_word_inside_a_longer_name_is_redacted(name: str) -> None:
-    secret = j("q7ZrT9wX", "kL2mP4sV")
-    assert_clean(sr.redact_text(f"{name}={secret}")[0], secret)
+@pytest.mark.parametrize("separator", ["=", ": ", " = "])
+def test_a_credential_word_inside_a_longer_name_is_redacted(name: str, separator: str) -> None:
+    assert_clean(sr.redact_text(f"{name}{separator}{RANDOM}")[0], RANDOM)
 
 
-@pytest.mark.parametrize("value", [j("summer2024", "Password"), j("jahia2024", "Pass"), j("summer", "Password"), j("a.b2024", "Pass"),
-    j("summer", "_password"), j("acme.our", "SummerPassword"), j("summer2024.my", "Password")])
-def test_a_password_that_ends_with_a_credential_word_is_redacted(value: str) -> None:
-    assert_clean(sr.redact_text(f"DB_PASSWORD={value}")[0], value)
+@pytest.mark.parametrize("value", [
+    j("summer2024", "Password"), j("jahia2024", "Pass"), j("summer", "_password"),
+    j("acme.our", "SummerPassword"), j("summer2024.my", "Password"),
+])
+@pytest.mark.parametrize("text", [
+    "DB_PASSWORD={}", "DB_PASSWORD: {}", "db_password={}", "db_password = {}", "a.b.password={}", "--password={}",
+])
+def test_a_password_that_reads_like_a_name_is_redacted(text: str, value: str) -> None:
+    assert_clean(sr.redact_text(text.format(value))[0], value)
 
 
-@pytest.mark.parametrize("depth", [1, 2, 3])
-@pytest.mark.parametrize("text", ['{{"password": "{}"}}', 'DB_PASSWORD="{}"', '{{"token": "{}"}}'])
-def test_an_assignment_in_nested_json_is_redacted(text: str, depth: int) -> None:
-    secret = j("q7ZrT9wX", "kL2mP4sV")
-    value = text.format(secret)
+@pytest.mark.parametrize("before", ["", "\n", "\u2192", "\x1b[32m"])
+@pytest.mark.parametrize("value", [j("q7ZrT9", "wXkL2m"), j("AbCdEfGh", "IjKlMnOp")])
+def test_an_environment_token_is_redacted_whatever_its_form(value: str, before: str) -> None:
+    text = f"{before}VAULT_TOKEN={value}"
+    assert_clean(sr.redact_text(text)[0], value)
+    assert_clean(sr.redact_text(json.dumps(text))[0], value)
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2, 3])
+@pytest.mark.parametrize("value", [
+    RANDOM, j("q7Zr ", "kL2m"), j("correct horse", " battery"), j("q7ZrT9wX", ";kL2m"), j("q7Zr)", "T9wX,kL"),
+    j('q7ZrT9"', "wXkL2m"),
+])
+@pytest.mark.parametrize("name", ["password", "client_secret", "SECRET_ACCESS_KEY"])
+def test_a_quoted_value_is_redacted_whole_at_each_level_of_json(name: str, value: str, depth: int) -> None:
+    text = json.dumps({name: value, "after": "kept"})
     for _ in range(depth):
-        value = json.dumps(value)
-    redacted, _ = sr.redact_attribute_value(value)
-    assert secret not in redacted
-    json.loads(redacted)
+        text = json.dumps(text)
+    redacted, _ = sr.redact_attribute_value(text)
+    for _ in range(depth):
+        redacted = json.loads(redacted)
+    assert json.loads(redacted) == {name: "[REDACTED:credential_assignment]", "after": "kept"}
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_a_bare_json_number_is_redacted_in_valid_json(depth: int) -> None:
+    text = json.dumps({"dbPassword": 1234567890, "resetToken": 1735480000000000, "after": [1]})
+    for _ in range(depth):
+        text = json.dumps(text)
+    redacted, _ = sr.redact_attribute_value(text)
+    for _ in range(depth):
+        redacted = json.loads(redacted)
+    marker = "[REDACTED:credential_assignment]"
+    assert json.loads(redacted) == {"dbPassword": marker, "resetToken": marker, "after": [1]}
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_an_empty_variable_does_not_reach_the_next_line(depth: int) -> None:
+    text = "VAULT_TOKEN=\nVAULT_ADDR=http://127.0.0.1:8200\nPGPASSWORD=\nPGHOST=db.internal"
+    for _ in range(depth):
+        text = json.dumps(text)
+    assert sr.redact_text(text) == (text, Counter())
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+@pytest.mark.parametrize("name", ["x-amz-security-token", "aws_secret_access_key"])
+def test_an_aws_header_in_nested_json_is_redacted(name: str, depth: int) -> None:
+    secret = B62[:40]
+    text = json.dumps({name: secret})
+    for _ in range(depth):
+        text = json.dumps(text)
+    assert_clean(sr.redact_text(text)[0], secret)
+    assert_clean(sr.redact_text(f"{name}={secret}")[0], secret)
 
 
 def test_a_url_password_without_a_user_is_redacted() -> None:
@@ -215,13 +267,24 @@ def test_a_url_password_without_a_user_is_redacted() -> None:
     '"cache_read_input_tokens": 1234567890123456',
     "token: Optional[str] = None",
     "token = parser.next_token()",
+    "token = secrets.token_urlsafe(32)",
+    "token = hashlib.sha256(raw).hexdigest()",
+    "token = settings.OAUTH2_ACCESS_TOKEN",
+    'token = "identifier"',
+    "TOKEN_URL=https://login.internal/oauth2/v2.0/token",
+    "DB_PASSWORD_FILE=/run/secrets/db_password",
     "bypass=/usr/local/bin/tool",
     "OLDPWD=/Users/someone/project",
     "dbPassword = config.dbPassword",
+    "this.dbPassword = dbPassword;",
+    "const dbPassword = process.env.DB_PASSWORD",
+    "validatePassword = function(password)",
     "ssh://git@github.com/org/repo.git",
 ])
 def test_a_name_or_a_value_that_is_no_credential_is_kept(text: str) -> None:
     assert sr.redact_text(text) == (text, Counter())
+    encoded = json.dumps(text)
+    assert sr.redact_text(encoded) == (encoded, Counter())
 
 
 def test_bare_hex_without_a_credential_label_is_kept() -> None:
