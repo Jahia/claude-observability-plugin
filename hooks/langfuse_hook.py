@@ -371,6 +371,87 @@ def info(msg: str) -> None:
             pass
 
 
+# ----------------- SessionEnd hand-over -----------------
+def read_hook_payload() -> Dict[str, Any]:
+    """
+    Claude Code hooks pass a JSON payload on stdin.
+    This script tolerates missing/empty stdin by returning {}.
+    """
+    try:
+        data = sys.stdin.read()
+        debug(f"stdin received {len(data)} chars")
+        if not data.strip():
+            return {}
+        parsed = json.loads(data)
+        if isinstance(parsed, dict):
+            debug(f"payload top-level keys: {sorted(parsed.keys())}")
+            return parsed
+        debug(f"payload is {type(parsed).__name__}, expected object; exiting.")
+        return {}
+    except Exception as e:
+        debug(f"read_hook_payload exception: {e!r}")
+        return {}
+
+def is_session_end_hook_payload(payload: Dict[str, Any]) -> bool:
+    hook_event_name = payload.get("hook_event_name") or payload.get("hookEventName")
+    return hook_event_name == "SessionEnd"
+
+def spawn_detached_worker(payload: Dict[str, Any]) -> bool:
+    """Re-run this hook in a new session that survives Claude Code's exit.
+
+    The worker gets the payload on stdin and DETACHED_WORKER_ENV set.
+    Returns False (caller handles the payload inline) if spawning fails or
+    CC_LANGFUSE_NO_DETACH=true.
+    """
+    if _opt("CC_LANGFUSE_NO_DETACH").lower() == "true":
+        return False
+    try:
+        import subprocess
+        env = dict(os.environ)
+        env[DETACHED_WORKER_ENV] = "1"
+        kwargs: Dict[str, Any] = dict(
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            close_fds=True,
+        )
+        if os.name == "nt":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+        else:
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen([sys.executable, os.path.abspath(__file__)], **kwargs)
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(payload).encode("utf-8"))
+        proc.stdin.close()
+        return True
+    except Exception as e:
+        info(f"could not start detached SessionEnd worker ({type(e).__name__}: {e}); running inline")
+        return False
+
+def hand_over_session_end(payload: Dict[str, Any]) -> bool:
+    """Give the work of a SessionEnd to a detached worker, and say if the caller can exit.
+
+    Claude Code gives all the SessionEnd hooks 1.5 s, which the import of the SDK
+    alone can take, so this runs before it.
+    """
+    return (
+        is_session_end_hook_payload(payload)
+        and os.environ.get(DETACHED_WORKER_ENV) != "1"
+        and get_langfuse_config() is not None
+        and spawn_detached_worker(payload)
+    )
+
+_payload: Optional[Dict[str, Any]] = None
+if __name__ == "__main__":
+    _payload = read_hook_payload()
+    if hand_over_session_end(_payload):
+        sys.exit(0)
+
+
 # ----------------- Langfuse import (fail-open) -----------------
 # Everything above this guard runs before the SDK import and must stay
 # stdlib-only and parseable on Python 3.9 so this failure path can log.
@@ -764,26 +845,6 @@ def create_langfuse_client(config: LangfuseConfig) -> Optional[Langfuse]:
 
 
 # ----------------- Hook payload -----------------
-def read_hook_payload() -> Dict[str, Any]:
-    """
-    Claude Code hooks pass a JSON payload on stdin.
-    This script tolerates missing/empty stdin by returning {}.
-    """
-    try:
-        data = sys.stdin.read()
-        debug(f"stdin received {len(data)} chars")
-        if not data.strip():
-            return {}
-        parsed = json.loads(data)
-        if isinstance(parsed, dict):
-            debug(f"payload top-level keys: {sorted(parsed.keys())}")
-            return parsed
-        debug(f"payload is {type(parsed).__name__}, expected object; exiting.")
-        return {}
-    except Exception as e:
-        debug(f"read_hook_payload exception: {e!r}")
-        return {}
-
 def extract_session_id_and_transcript_path(payload: Dict[str, Any]) -> Tuple[Optional[str], Optional[Path]]:
     """
     Tries a few plausible field names; exact keys can vary across hook types/versions.
@@ -824,10 +885,6 @@ def get_session_id_and_transcript_path(payload: Dict[str, Any]) -> Optional[Tupl
         return None
 
     return session_id, transcript_path
-
-def is_session_end_hook_payload(payload: Dict[str, Any]) -> bool:
-    hook_event_name = payload.get("hook_event_name") or payload.get("hookEventName")
-    return hook_event_name == "SessionEnd"
 
 
 # ----------------- State file concurrency control -----------------
@@ -4155,45 +4212,8 @@ def flush_and_shutdown_langfuse_client(langfuse: Optional[Langfuse]) -> None:
         pass
 
 
-def spawn_detached_worker(payload: Dict[str, Any]) -> bool:
-    """Re-run this hook in a new session that survives Claude Code's exit.
-
-    The worker gets the payload on stdin and DETACHED_WORKER_ENV set.
-    Returns False (caller handles the payload inline) if spawning fails or
-    CC_LANGFUSE_NO_DETACH=true.
-    """
-    if _opt("CC_LANGFUSE_NO_DETACH").lower() == "true":
-        return False
-    try:
-        import subprocess
-        env = dict(os.environ)
-        env[DETACHED_WORKER_ENV] = "1"
-        kwargs: Dict[str, Any] = dict(
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            close_fds=True,
-        )
-        if os.name == "nt":
-            kwargs["creationflags"] = (
-                getattr(subprocess, "DETACHED_PROCESS", 0)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            )
-        else:
-            kwargs["start_new_session"] = True
-        proc = subprocess.Popen([sys.executable, os.path.abspath(__file__)], **kwargs)
-        assert proc.stdin is not None
-        proc.stdin.write(json.dumps(payload).encode("utf-8"))
-        proc.stdin.close()
-        return True
-    except Exception as e:
-        info(f"could not start detached SessionEnd worker ({type(e).__name__}: {e}); running inline")
-        return False
-
-
 # ----------------- Main -----------------
-def main() -> int:
+def main(payload: Optional[Dict[str, Any]] = None) -> int:
     start = time.time()
     debug("Hook started")
 
@@ -4207,7 +4227,8 @@ def main() -> int:
         log_missing_langfuse_config()
         return 0
 
-    payload = read_hook_payload()
+    if payload is None:
+        payload = read_hook_payload()
     hook_context = get_session_id_and_transcript_path(payload)
     if hook_context is None:
         return 0
@@ -4215,12 +4236,6 @@ def main() -> int:
     session_id, transcript_path = hook_context
     flush_deferred_agent_turns = is_session_end_hook_payload(payload)
     is_detached_worker = os.environ.get(DETACHED_WORKER_ENV) == "1"
-
-    # SessionEnd runs synchronously and Claude Code kills it during shutdown,
-    # so hand the work to a detached process that outlives the CLI.
-    if flush_deferred_agent_turns and not is_detached_worker and spawn_detached_worker(payload):
-        debug(f"SessionEnd handed to detached worker (session={session_id})")
-        return 0
 
     langfuse = create_langfuse_client(config)
     if langfuse is None:
@@ -4265,4 +4280,4 @@ def main() -> int:
         flush_and_shutdown_langfuse_client(langfuse)
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(_payload))

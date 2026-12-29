@@ -9,8 +9,13 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
+import subprocess
+import sys
 import threading
+import time
 import types
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -252,8 +257,6 @@ def test_split_into_requests(hook_module):
 
 # ---- Detached SessionEnd worker ----
 def test_spawn_detached_worker(hook_module, monkeypatch):
-    import subprocess
-
     captured: dict = {}
 
     class FakeStdin:
@@ -281,6 +284,40 @@ def test_spawn_detached_worker(hook_module, monkeypatch):
 def test_spawn_detached_worker_opt_out(hook_module, monkeypatch):
     monkeypatch.setenv("CC_LANGFUSE_NO_DETACH", "true")
     assert hook_module.spawn_detached_worker({}) is False
+
+
+@pytest.mark.parametrize("event, no_detach, importers", [
+    ("SessionEnd", "", ["worker"]),
+    ("SessionEnd", "true", ["hook"]),
+    ("Stop", "", ["hook"]),
+])
+def test_only_the_worker_of_a_session_end_imports_the_sdk(tmp_path, event, no_detach, importers):
+    imports = tmp_path / "imports"
+    (tmp_path / "langfuse.py").write_text(
+        "import os\n"
+        f"with open({str(imports)!r}, 'a') as f:\n"
+        "    f.write('worker\\n' if os.environ.get('CC_LANGFUSE_DETACHED_WORKER') else 'hook\\n')\n"
+        "raise ImportError('stop here')\n"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(tmp_path),
+        "CC_LANGFUSE_STATE_DIR": str(tmp_path / "state"),
+        "CC_LANGFUSE_NO_DETACH": no_detach,
+        "LANGFUSE_PUBLIC_KEY": "pk",
+        "LANGFUSE_SECRET_KEY": "sk",
+        "LANGFUSE_BASE_URL": "http://127.0.0.1:9",
+    }
+    hook = Path(__file__).resolve().parents[2] / "hooks" / "langfuse_hook.py"
+    payload = json.dumps({"hook_event_name": event, "session_id": "s", "transcript_path": "t"})
+
+    assert subprocess.run([sys.executable, str(hook)], input=payload, text=True, env=env).returncode == 0
+
+    deadline = time.monotonic() + 30
+    while not imports.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.1)
+    assert imports.read_text().split() == importers
 
 
 def test_a_session_end_whose_export_is_not_confirmed_stays_open_for_the_next_run(
