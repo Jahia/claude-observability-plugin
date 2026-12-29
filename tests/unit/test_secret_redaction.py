@@ -286,9 +286,9 @@ def test_large_attribute_is_scanned_quickly() -> None:
 
     filler = "lorem ipsum dolor sit amet, " * 200_000
     text = filler + FAKES["github_token"] + filler
-    start = time.perf_counter()
+    start = time.process_time()
     redacted, hits = sr.redact_text(text)
-    assert time.perf_counter() - start < 5.0
+    assert time.process_time() - start < 5.0
     assert hits["github_token"] == 1
 
 
