@@ -51,7 +51,9 @@ claude plugin install langfuse-observability@langfuse-observability \
 ```
 
 These three values are required. The plugin has no default host, so it sends
-nothing until `LANGFUSE_BASE_URL` names your Langfuse.
+nothing until `LANGFUSE_BASE_URL` names your Langfuse: `https://cloud.langfuse.com`
+for the EU region, `https://us.cloud.langfuse.com` for the US region, or the URL
+of your own server.
 Get the keys from the API Keys page in your Langfuse project settings. The
 secret key is held in your OS keychain, not in a file.
 
