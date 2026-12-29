@@ -285,11 +285,22 @@ def test_spawn_detached_worker(hook_module, monkeypatch):
 
 def test_spawn_detached_worker_opt_out(hook_module, monkeypatch):
     monkeypatch.setenv("CC_LANGFUSE_NO_DETACH", "true")
+    monkeypatch.setattr(subprocess, "Popen", lambda *_, **__: pytest.fail("a worker started"))
+    assert hook_module.spawn_detached_worker({}) is False
+
+
+def test_spawn_detached_worker_reports_a_process_that_does_not_start(hook_module, monkeypatch):
+    def refuse(*_: Any, **__: Any) -> None:
+        raise OSError("no process")
+
+    monkeypatch.delenv("CC_LANGFUSE_NO_DETACH", raising=False)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
     assert hook_module.spawn_detached_worker({}) is False
 
 
 @pytest.mark.parametrize("event, options, importers", [
     ("SessionEnd", {}, ["worker"]),
+    ("SessionEnd", {"LANGFUSE_BASE_URL": ""}, ["hook"]),
     ("SessionEnd", {"CC_LANGFUSE_TRACEPARENT": f"00-{'a' * 32}-{'b' * 16}-01"}, ["worker"]),
     ("SessionEnd", {"CC_LANGFUSE_NO_DETACH": "true"}, ["hook"]),
     ("Stop", {}, ["hook"]),
@@ -308,6 +319,7 @@ def test_only_the_worker_of_a_session_end_imports_the_sdk(tmp_path, event, optio
         "PYTHONPATH": str(tmp_path),
         "CC_LANGFUSE_STATE_DIR": str(log.parent),
         "CC_LANGFUSE_DEBUG": "true",
+        "CC_LANGFUSE_NO_DETACH": "",
         "LANGFUSE_PUBLIC_KEY": "pk",
         "LANGFUSE_SECRET_KEY": "sk",
         "LANGFUSE_BASE_URL": "http://127.0.0.1:9",
@@ -319,7 +331,7 @@ def test_only_the_worker_of_a_session_end_imports_the_sdk(tmp_path, event, optio
     assert subprocess.run([sys.executable, str(hook)], input=payload, text=True, env=env).returncode == 0
 
     deadline = time.monotonic() + 30
-    end = f"Transcript path does not exist: {tmp_path / 'none'}"
+    end = f"Transcript path does not exist: {tmp_path / 'none'}" if env["LANGFUSE_BASE_URL"] else "missing LANGFUSE_BASE_URL"
     while end not in log.read_text() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert end in log.read_text()
