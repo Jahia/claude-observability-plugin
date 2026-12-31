@@ -160,9 +160,6 @@ _STRONG_NAME = re.compile(_SECRET_KEY_NAMES, re.IGNORECASE)
 _BARE_VALUE = re.compile(r"[^\s\"'\\,;)}\]]{8,}")
 _QUOTE_RUN = re.compile(r"(?<!\\)(?:(\\*)([\"'])|(\\+)[nr])|\n")
 _MIN_VALUE = 8
-_RANDOM_WORD = re.compile(r"(?=.*\d).{16,}")
-# A token can have no digit. A call or an error name mixes its cases too, but has `(` or ends with `:`.
-_RANDOM_QUOTED_WORD = re.compile(_RANDOM_WORD.pattern + r"|(?=.*[a-z][A-Z]|(?:[a-z]+|[A-Z]+)\W?$)[^()]{15,}[^():]")
 # The start of a bare value is enough to tell source code from a secret.
 _MAX_JUDGED = 512
 # What follows a quote that ends a JSON string.
@@ -215,10 +212,8 @@ def _is_code(text: str, match: "re.Match[str]", value: str, start: int, quoted: 
         return False
     if match.group("name")[:5].lower() == "token" and not _STRONG_NAME.search(name):
         # Source code often names a variable `token`.
-        words = [word for word in re.split(r"\s+|(?<!\\)\\+[nrt]", value) if word]
-        one_long_word = quoted and len(words) == 1 and len(words[0]) >= 16
-        random_word = _RANDOM_QUOTED_WORD if quoted else _RANDOM_WORD
-        if not one_long_word and not any(random_word.fullmatch(word) for word in words):
+        words = re.split(r"\s+|(?<!\\)\\+[nrt]", value)
+        if not any(len(word) >= 16 and (quoted or re.search(r"\d", word)) for word in words):
             return True
     if quoted:
         return False
