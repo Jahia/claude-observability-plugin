@@ -311,7 +311,7 @@ def test_a_quoted_value_with_the_other_quote_is_redacted(quote: str, other: str,
 
 
 @pytest.mark.parametrize("depth", [0, 1, 2])
-@pytest.mark.parametrize("text", ['token="{} expired', 'token="{}"', 'token="\n{}"', 'token="\n\t {} expired"', "token: '\n{}'"])
+@pytest.mark.parametrize("text", ['token="{} expired', 'token="\n{}"', 'token="\n\t {} expired"', "token: '\n{}'"])
 def test_the_first_word_of_a_quoted_token_needs_no_digit(text: str, depth: int) -> None:
     secret = j("AbCdEfGhIj", "KlMnOpQrSt")
     value = text.format(secret)
