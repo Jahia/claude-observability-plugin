@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "langfuse>=4.7,<5",
+#   "langfuse==4.18.0",
 # ]
 # ///
 """
@@ -12,19 +12,20 @@ Claude Code -> Langfuse hook
 
 import base64
 import contextlib
+import contextvars
 import json
 import logging
 import os
-import random
 import sys
 import threading
 import time
 import hashlib
+import importlib.util
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 # ----------------- Configuration -----------------
@@ -40,11 +41,36 @@ DEBUG = _opt("CC_LANGFUSE_DEBUG").lower() == "true"
 SKILL_TAGS = (_opt("CC_LANGFUSE_SKILL_TAGS") or "true").lower() == "true"
 CAPTURE_SKILL_CONTENT = _opt("CC_LANGFUSE_CAPTURE_SKILL_CONTENT").lower() == "true"
 CAPTURE_IMAGES = (_opt("CC_LANGFUSE_CAPTURE_IMAGES") or "true").lower() == "true"
+# Secret redaction is on unless explicitly turned off: transcripts carry
+# whatever a session printed, including credentials.
+REDACT_SECRETS = (_opt("CC_LANGFUSE_REDACT_SECRETS") or "true").lower() != "false"
+CAPTURE_HISTORY = _opt("CC_LANGFUSE_CAPTURE_HISTORY").lower() == "true"
 OPERATOR_TAGS_VAR = "CC_LANGFUSE_TRACE_TAGS"
 try:
     MAX_CHARS = int(_opt("CC_LANGFUSE_MAX_CHARS") or "20000")
 except ValueError:
     MAX_CHARS = 20000
+
+def _positive_float_opt(name: str, default: float) -> float:
+    try:
+        value = float(_opt(name) or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+# Upper bound for confirming that a firing's spans reached Langfuse. The Stop
+# hook runs async and the SessionEnd work runs in a detached worker, so this
+# budget never blocks Claude Code.
+FLUSH_TIMEOUT_S = _positive_float_opt("CC_LANGFUSE_FLUSH_TIMEOUT_S", 120.0)
+# Per-request timeout of the OTLP export (the SDK default of 5s is too short
+# for large backlogs, especially with image capture on).
+EXPORT_REQUEST_TIMEOUT_S = int(_positive_float_opt("CC_LANGFUSE_EXPORT_TIMEOUT_S", 30.0))
+# Target size of one OTLP export request; batches are split to stay below it.
+MAX_REQUEST_BYTES = int(_positive_float_opt("CC_LANGFUSE_MAX_REQUEST_MB", 8.0) * 1024 * 1024)
+# The OTLP HTTP exporter's own limit; a single span above it is undeliverable.
+HARD_REQUEST_LIMIT_BYTES = 64 * 1024 * 1024
+# Set on the detached worker that SessionEnd hands its work to.
+DETACHED_WORKER_ENV = "CC_LANGFUSE_DETACHED_WORKER"
 
 MAX_OPERATOR_TAGS = 20
 MAX_OPERATOR_TAG_CHARS = 200
@@ -237,7 +263,6 @@ def get_langfuse_config() -> Optional[LangfuseConfig]:
     public_key, public_key_source = _core_opt("LANGFUSE_PUBLIC_KEY")
     secret_key, secret_key_source = _core_opt("LANGFUSE_SECRET_KEY")
     host, host_source = _core_opt("LANGFUSE_BASE_URL")
-    host = host or "https://cloud.langfuse.com"
     user_id = _core_opt("LANGFUSE_USER_ID")[0] or None
     trace_seed = _opt("CC_LANGFUSE_TRACE_SEED") or None
     parent_trace_id, parent_span_id = get_parent_trace_context_from_env()
@@ -247,17 +272,17 @@ def get_langfuse_config() -> Optional[LangfuseConfig]:
         info("CC_LANGFUSE_TRACE_SEED ignored: parent trace context takes precedence")
         trace_seed = None
 
-    if not public_key or not secret_key:
+    if not public_key or not secret_key or not host:
         return None
 
     # Export auth failures are swallowed downstream (capped background flush),
     # so this is the only place a torn key/host pair is still diagnosable.
-    sources = {s for s in (public_key_source, secret_key_source, host_source) if s}
+    sources = {public_key_source, secret_key_source, host_source}
     if len(sources) > 1:
         info(
             "Langfuse config is mixed-source: public_key from "
             f"{public_key_source}, secret_key from {secret_key_source}, "
-            f"base_url from {host_source or 'default'} — mismatched key/host "
+            f"base_url from {host_source} — mismatched key/host "
             "pairs fail with 401 and traces are dropped."
         )
 
@@ -272,12 +297,8 @@ def get_langfuse_config() -> Optional[LangfuseConfig]:
     )
 
 def _missing_langfuse_keys() -> List[str]:
-    missing = []
-    if not _core_opt("LANGFUSE_PUBLIC_KEY")[0]:
-        missing.append("LANGFUSE_PUBLIC_KEY")
-    if not _core_opt("LANGFUSE_SECRET_KEY")[0]:
-        missing.append("LANGFUSE_SECRET_KEY")
-    return missing
+    names = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_BASE_URL")
+    return [name for name in names if not _core_opt(name)[0]]
 
 def _plugin_load_identity() -> str:
     # CLAUDE_PLUGIN_DATA ends in "<plugin-name>-<identity>", so the identity this
@@ -343,6 +364,80 @@ def info(msg: str) -> None:
             pass
 
 
+# ----------------- Hook payload and SessionEnd hand-over -----------------
+def read_hook_payload() -> Dict[str, Any]:
+    """
+    Claude Code hooks pass a JSON payload on stdin.
+    This script tolerates missing/empty stdin by returning {}.
+    """
+    try:
+        data = sys.stdin.read()
+        debug(f"stdin received {len(data)} chars")
+        if not data.strip():
+            return {}
+        parsed = json.loads(data)
+        if isinstance(parsed, dict):
+            debug(f"payload top-level keys: {sorted(parsed.keys())}")
+            return parsed
+        debug(f"payload is {type(parsed).__name__}, expected object; exiting.")
+        return {}
+    except Exception as e:
+        debug(f"read_hook_payload exception: {e!r}")
+        return {}
+
+def is_session_end_hook_payload(payload: Dict[str, Any]) -> bool:
+    hook_event_name = payload.get("hook_event_name") or payload.get("hookEventName")
+    return hook_event_name == "SessionEnd"
+
+def spawn_detached_worker(payload: Dict[str, Any]) -> bool:
+    """Re-run this hook in a new session that survives Claude Code's exit.
+
+    The worker gets the payload on stdin and DETACHED_WORKER_ENV set.
+    Returns False (caller handles the payload inline) if spawning fails or
+    CC_LANGFUSE_NO_DETACH=true.
+    """
+    if _opt("CC_LANGFUSE_NO_DETACH").lower() == "true":
+        return False
+    try:
+        import subprocess
+        env = dict(os.environ)
+        env[DETACHED_WORKER_ENV] = "1"
+        kwargs: Dict[str, Any] = dict(
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            close_fds=True,
+        )
+        if os.name == "nt":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+        else:
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen([sys.executable, os.path.abspath(__file__)], **kwargs)
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(payload).encode("utf-8"))
+        proc.stdin.close()
+        return True
+    except Exception as e:
+        info(f"could not start detached SessionEnd worker ({type(e).__name__}: {e}); running inline")
+        return False
+
+# SessionEnd hooks share 1.5 s by default, and the SDK import alone can take longer.
+if __name__ == "__main__":
+    _payload = read_hook_payload()
+    if (
+        is_session_end_hook_payload(_payload)
+        and os.environ.get(DETACHED_WORKER_ENV) != "1"
+        and not _missing_langfuse_keys()
+        and spawn_detached_worker(_payload)
+    ):
+        debug(f"SessionEnd handed to detached worker (session={_payload.get('session_id')})")
+        sys.exit(0)
+
+
 # ----------------- Langfuse import (fail-open) -----------------
 # Everything above this guard runs before the SDK import and must stay
 # stdlib-only and parseable on Python 3.9 so this failure path can log.
@@ -366,43 +461,378 @@ try:
 except Exception:
     LangfuseMedia = None
 
+def load_secret_redaction_mask() -> Optional[Any]:
+    """Load the export-stage redaction mask from secret_redaction.py beside this hook.
+
+    Returns None when the module cannot be loaded; the caller then refuses to
+    export rather than sending unredacted transcripts.
+    """
+    module_path = Path(__file__).resolve().parent / "secret_redaction.py"
+    try:
+        spec = importlib.util.spec_from_file_location("langfuse_hook_secret_redaction", module_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        def log_counts(hits: Any) -> None:
+            info(f"Redacted secrets before export: {module.summarize(hits)}")
+
+        return module.make_mask_otel_spans(on_redaction=log_counts)
+    except Exception as e:
+        info(f"Secret redaction unavailable ({type(e).__name__}: {e}); tracing disabled for this turn")
+        return None
+
+
+# ----------------- Export reliability -----------------
+# Progress is committed to the state file only after the firing's spans are
+# confirmed exported; an unconfirmed firing leaves the state untouched and the
+# next firing re-emits the same turns. Re-emission is idempotent because span
+# ids are derived deterministically from the observation's identity (Langfuse
+# upserts observations by id), so a retry overwrites instead of duplicating.
+
+# Seed for the next span id; set around tracer.start_span by _start_backdated.
+_SPAN_ID_SEED: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+    "cc_langfuse_span_id_seed", default=None
+)
+# Disambiguates otherwise identical observations within one firing. Emission
+# order is transcript order, so a retry from the same state reproduces it.
+_SPAN_SEED_OCCURRENCES: Dict[str, int] = {}
+# Metadata fields that identify an observation (stable across firings).
+_IDENTITY_METADATA_KEYS = ("tool_id", "agent_id", "assistant_index")
+
+
+def span_id_from_seed(seed: str) -> int:
+    return int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16], 16) or 1
+
+
+def phantom_span_id(trace_id_hex: str) -> int:
+    """Span id of a never-exported carrier parent, stable per trace."""
+    return span_id_from_seed(f"phantom:{trace_id_hex}")
+
+
+def _stable_digest(value: Any) -> str:
+    try:
+        # Non-JSON values (e.g. LangfuseMedia) collapse to their type name:
+        # their repr carries a memory address that differs between runs.
+        raw = json.dumps(value, sort_keys=True, ensure_ascii=False,
+                         default=lambda o: f"<{type(o).__name__}>")
+    except Exception:
+        raw = f"<{type(value).__name__}>"
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def build_span_seed(*, trace_id_hex: Optional[str], parent_span_id_hex: Optional[str],
+                    name: str, as_type: str, start_ns: Optional[int],
+                    obs_kwargs: Dict[str, Any]) -> Optional[str]:
+    """Deterministic identity of an observation, or None (random id)."""
+    if not trace_id_hex:
+        return None
+    metadata = obs_kwargs.get("metadata")
+    identity = {}
+    if isinstance(metadata, dict):
+        identity = {k: metadata.get(k) for k in _IDENTITY_METADATA_KEYS if metadata.get(k)}
+    base = "|".join([
+        trace_id_hex,
+        parent_span_id_hex or "",
+        name,
+        as_type,
+        str(start_ns),
+        # The input of a generation depends on CC_LANGFUSE_CAPTURE_HISTORY.
+        _stable_digest(None if as_type == "generation" else obs_kwargs.get("input")),
+        _stable_digest(identity),
+    ])
+    occurrence = _SPAN_SEED_OCCURRENCES.get(base, 0)
+    _SPAN_SEED_OCCURRENCES[base] = occurrence + 1
+    return f"{base}|{occurrence}"
+
+
+@contextlib.contextmanager
+def seeded_span_id(seed: Optional[str]):
+    token = _SPAN_ID_SEED.set(seed)
+    try:
+        yield
+    finally:
+        _SPAN_ID_SEED.reset(token)
+
+
+def make_seeded_id_generator() -> Optional[Any]:
+    try:
+        from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
+    except Exception:
+        return None
+
+    class SeededIdGenerator(RandomIdGenerator):
+        def generate_span_id(self) -> int:
+            seed = _SPAN_ID_SEED.get()
+            if seed:
+                return span_id_from_seed(seed)
+            return super().generate_span_id()
+
+    return SeededIdGenerator()
+
+
+class ExportLedger:
+    """Counts what the exporter actually delivered during this process."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.available = False  # True once the recording exporter is wired in
+        self.exported = 0
+        self.failed = 0
+        self.oversized = 0
+        # Spans that ended (counted by a span processor). Spans the SDK's
+        # batch queue drops never reach the exporter, so ended > delivered
+        # reveals them.
+        self.counting = False
+        self.ended = 0
+
+    def record_ended(self) -> None:
+        with self.lock:
+            self.ended += 1
+
+    def undelivered(self) -> int:
+        with self.lock:
+            return self.ended - (self.exported + self.failed + self.oversized)
+
+    def record_oversized(self, count: int) -> None:
+        with self.lock:
+            self.oversized += count
+
+    def record(self, count: int, ok: bool) -> None:
+        with self.lock:
+            if ok:
+                self.exported += count
+            else:
+                self.failed += count
+
+
+EXPORT_LEDGER = ExportLedger()
+
+
+def split_into_requests(spans: Any, size_of: Callable[[Any], int], max_bytes: int,
+                        hard_limit: int) -> Tuple[List[List[Any]], List[Tuple[Any, int]]]:
+    """Group spans into requests of at most max_bytes (a single larger span
+    gets a request of its own); spans above hard_limit are returned apart."""
+    chunks: List[List[Any]] = []
+    oversized: List[Tuple[Any, int]] = []
+    current: List[Any] = []
+    current_size = 0
+    for span in spans:
+        size = size_of(span)
+        if size > hard_limit:
+            oversized.append((span, size))
+            continue
+        if current and current_size + size > max_bytes:
+            chunks.append(current)
+            current, current_size = [], 0
+        current.append(span)
+        current_size += size
+    if current:
+        chunks.append(current)
+    return chunks, oversized
+
+
+def build_recording_span_exporter(config: "LangfuseConfig") -> Optional[Any]:
+    """The SDK's default OTLP exporter, wrapped to record export outcomes.
+
+    Mirrors the exporter Langfuse builds itself (endpoint, auth and SDK
+    headers) with a longer request timeout. Returns None if the OTel pieces
+    are unavailable; the client then uses its own exporter and export
+    failures stay invisible (only flush timeouts are detected).
+    """
+    try:
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+    except Exception as e:
+        debug(f"recording exporter unavailable: {e}")
+        return None
+    try:
+        import langfuse as _langfuse_pkg
+        sdk_version = getattr(_langfuse_pkg, "__version__", "unknown")
+    except Exception:
+        sdk_version = "unknown"
+    auth = base64.b64encode(f"{config.public_key}:{config.secret_key}".encode("utf-8")).decode("ascii")
+    export_path = os.environ.get("LANGFUSE_OTEL_TRACES_EXPORT_PATH") or "api/public/otel/v1/traces"
+    inner = OTLPSpanExporter(
+        endpoint=f"{config.host.rstrip('/')}/{export_path.lstrip('/')}",
+        headers={
+            "Authorization": f"Basic {auth}",
+            "x-langfuse-sdk-name": "python",
+            "x-langfuse-sdk-version": sdk_version,
+            "x-langfuse-public-key": config.public_key,
+        },
+        timeout=EXPORT_REQUEST_TIMEOUT_S,
+    )
+
+    try:
+        from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+    except Exception:
+        encode_spans = None
+
+    def span_size(span: Any) -> int:
+        if encode_spans is None:
+            return 0
+        try:
+            return encode_spans([span]).ByteSize()
+        except Exception:
+            return 0
+
+    class RecordingSpanExporter(SpanExporter):
+        def export(self, spans):  # type: ignore[override]
+            # With CC_LANGFUSE_CAPTURE_HISTORY=true, generation inputs carry the
+            # conversation so far, so one late turn can serialize to tens of MB;
+            # a default 512-span batch then exceeds the exporter's request limit
+            # and is dropped whole.
+            # Split into requests of at most MAX_REQUEST_BYTES.
+            chunks, oversized = split_into_requests(spans, span_size, MAX_REQUEST_BYTES, HARD_REQUEST_LIMIT_BYTES)
+            for span, size in oversized:
+                # Can never be delivered; counting it as a failure would
+                # block the session's progress forever.
+                EXPORT_LEDGER.record_oversized(1)
+                info(f"Dropping span {getattr(span, 'name', '?')!r}: {size} bytes exceeds the "
+                     f"{HARD_REQUEST_LIMIT_BYTES}-byte request limit")
+
+            overall = SpanExportResult.SUCCESS
+            for chunk in chunks:
+                try:
+                    result = inner.export(chunk)
+                except Exception as e:
+                    info(f"Langfuse export raised {type(e).__name__}: {e}")
+                    result = SpanExportResult.FAILURE
+                ok = result == SpanExportResult.SUCCESS
+                EXPORT_LEDGER.record(len(chunk), ok)
+                if not ok:
+                    overall = SpanExportResult.FAILURE
+                    info(f"Langfuse export failed for {len(chunk)} span(s); they will be retried next firing")
+            return overall
+
+        def shutdown(self) -> None:
+            inner.shutdown()
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            return inner.force_flush(timeout_millis)
+
+    EXPORT_LEDGER.available = True
+    return RecordingSpanExporter()
+
+
+def confirm_export(langfuse: Optional[Any], timeout_s: float = FLUSH_TIMEOUT_S) -> bool:
+    """Flush everything emitted so far; True only if it provably arrived."""
+    if langfuse is None:
+        return True
+    outcome = {"flushed": False}
+
+    def _flush() -> None:
+        try:
+            resources = getattr(langfuse, "_resources", None)
+            tracer_provider = getattr(resources, "tracer_provider", None)
+            if tracer_provider is not None and hasattr(tracer_provider, "force_flush"):
+                flushed = tracer_provider.force_flush(int(timeout_s * 1000))
+            else:
+                langfuse.flush()
+                flushed = True
+            # Media uploads and score queues.
+            langfuse.flush()
+            outcome["flushed"] = bool(flushed)
+        except Exception as e:
+            info(f"Langfuse flush raised {type(e).__name__}: {e}")
+
+    t = threading.Thread(target=_flush, daemon=True)
+    t.start()
+    t.join(timeout_s + min(5.0, timeout_s))
+    if t.is_alive():
+        info(f"Langfuse flush did not finish within {timeout_s:.0f}s")
+        return False
+    if not outcome["flushed"]:
+        info("Langfuse flush timed out inside the SDK")
+        return False
+    if EXPORT_LEDGER.counting and EXPORT_LEDGER.available:
+        missing = EXPORT_LEDGER.undelivered()
+        if missing > 0:
+            info(f"{missing} span(s) never reached the exporter (dropped by the SDK queue)")
+            return False
+    return EXPORT_LEDGER.failed == 0
+
+
+def install_end_counter(langfuse: Any) -> None:
+    """Count ended spans so queue drops show up in confirm_export."""
+    try:
+        from opentelemetry.sdk.trace import SpanProcessor
+    except Exception:
+        return
+    provider = getattr(getattr(langfuse, "_resources", None), "tracer_provider", None)
+    if provider is None or not hasattr(provider, "add_span_processor"):
+        return
+
+    class EndCounter(SpanProcessor):
+        def on_end(self, span: Any) -> None:
+            EXPORT_LEDGER.record_ended()
+
+    try:
+        provider.add_span_processor(EndCounter())
+        EXPORT_LEDGER.counting = True
+    except Exception as e:
+        debug(f"end counter unavailable: {e}")
+
+
 def create_langfuse_client(config: LangfuseConfig) -> Optional[Langfuse]:
     # With capture off, stop the SDK from uploading base64 images it finds
     # in span payloads on its own. The SDK reads an empty value as enabled.
     if not CAPTURE_IMAGES and not os.environ.get("LANGFUSE_MEDIA_UPLOAD_ENABLED"):
         os.environ["LANGFUSE_MEDIA_UPLOAD_ENABLED"] = "false"
+    mask_kwargs: Dict[str, Any] = {}
+    if REDACT_SECRETS:
+        mask = load_secret_redaction_mask()
+        if mask is None:
+            return None
+        mask_kwargs["mask_otel_spans"] = mask
+    reliability_kwargs: Dict[str, Any] = {}
+    id_generator = make_seeded_id_generator()
+    if id_generator is not None:
+        reliability_kwargs["id_generator"] = id_generator
     try:
-        return Langfuse(
-            public_key=config.public_key,
-            secret_key=config.secret_key,
-            host=config.host,
-        )
+        span_exporter = build_recording_span_exporter(config)
+    except Exception as e:
+        info(f"recording exporter setup failed ({type(e).__name__}: {e}); using SDK default")
+        span_exporter = None
+    if span_exporter is not None:
+        reliability_kwargs["span_exporter"] = span_exporter
+    # The SDK's batch queue defaults to 2048 spans and silently drops the
+    # rest; a resumed long session emits far more in one firing.
+    os.environ.setdefault("OTEL_BSP_MAX_QUEUE_SIZE", "1000000")
+    try:
+        try:
+            langfuse = Langfuse(
+                public_key=config.public_key,
+                secret_key=config.secret_key,
+                host=config.host,
+                timeout=EXPORT_REQUEST_TIMEOUT_S,
+                **mask_kwargs,
+                **reliability_kwargs,
+            )
+        except TypeError:
+            # SDK without id_generator/span_exporter parameters. The mask stays:
+            # an SDK without it raises again, and nothing is exported.
+            EXPORT_LEDGER.available = False
+            langfuse = Langfuse(
+                public_key=config.public_key,
+                secret_key=config.secret_key,
+                host=config.host,
+                **mask_kwargs,
+            )
+        # A globally registered TracerProvider ignores id_generator; install
+        # it on the tracer directly so span ids stay deterministic.
+        tracer = getattr(langfuse, "_otel_tracer", None)
+        if id_generator is not None and tracer is not None and hasattr(tracer, "id_generator") \
+                and tracer.id_generator is not id_generator:
+            tracer.id_generator = id_generator
+        install_end_counter(langfuse)
+        return langfuse
     except Exception as e:
         info(f"Langfuse client creation failed ({type(e).__name__}: {e}); tracing disabled for this turn")
         return None
 
 
 # ----------------- Hook payload -----------------
-def read_hook_payload() -> Dict[str, Any]:
-    """
-    Claude Code hooks pass a JSON payload on stdin.
-    This script tolerates missing/empty stdin by returning {}.
-    """
-    try:
-        data = sys.stdin.read()
-        debug(f"stdin received {len(data)} chars")
-        if not data.strip():
-            return {}
-        parsed = json.loads(data)
-        if isinstance(parsed, dict):
-            debug(f"payload top-level keys: {sorted(parsed.keys())}")
-            return parsed
-        debug(f"payload is {type(parsed).__name__}, expected object; exiting.")
-        return {}
-    except Exception as e:
-        debug(f"read_hook_payload exception: {e!r}")
-        return {}
-
 def extract_session_id_and_transcript_path(payload: Dict[str, Any]) -> Tuple[Optional[str], Optional[Path]]:
     """
     Tries a few plausible field names; exact keys can vary across hook types/versions.
@@ -444,14 +874,93 @@ def get_session_id_and_transcript_path(payload: Dict[str, Any]) -> Optional[Tupl
 
     return session_id, transcript_path
 
-def is_session_end_hook_payload(payload: Dict[str, Any]) -> bool:
-    hook_event_name = payload.get("hook_event_name") or payload.get("hookEventName")
-    return hook_event_name == "SessionEnd"
-
 
 # ----------------- State file concurrency control -----------------
 def get_session_lock_path(key: str) -> Path:
     return STATE_DIR / f"langfuse_state.{key[:16]}.lock"
+
+
+# How long SessionEnd waits for the session lock: well inside Claude Code's
+# default 1.5 s SessionEnd budget, which also has to cover interpreter start-up,
+# the emit and the flush.
+SESSION_END_LOCK_TIMEOUT_S = 0.5
+
+
+def get_session_end_marker_path(key: str) -> Path:
+    """Published by SessionEnd (the time of its request and the transcript size
+    it saw) before it waits for the session lock. Whichever run holds the lock
+    first after that claims it, does the final flush up to that size, and
+    removes the claim."""
+    return STATE_DIR / f"langfuse_state.{key[:16]}.session_end"
+
+
+def get_session_end_claim_path(key: str) -> Path:
+    """A request a lock holder has taken and is serving. A run that dies
+    mid-flush leaves it here, and the next run serves it."""
+    return STATE_DIR / f"langfuse_state.{key[:16]}.session_end_claim"
+
+
+def read_session_end_request(marker: Path) -> Optional[Tuple[float, int]]:
+    """The (request time, transcript size) a SessionEnd wrote, or None."""
+    try:
+        requested_at, transcript_size = marker.read_text(encoding="utf-8").split()
+        return float(requested_at), int(transcript_size)
+    except (OSError, ValueError):
+        return None
+
+
+def publish_session_end_request(marker: Path, transcript_size: int) -> None:
+    """Write a SessionEnd request in one step: a reader sees the previous file
+    or the new one, never a partly written one."""
+    tmp = marker.with_name(f"{marker.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(f"{time.time():.6f} {transcript_size}", encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(tmp, marker)
+            return
+        except PermissionError:
+            # Windows refuses to replace a file another process has open;
+            # readers hold it only for one read.
+            if attempt == 4:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.01)
+
+
+def _try_lock_file(fh: Any) -> Optional[bool]:
+    """Try once to lock fh exclusively: True when locked, False when another
+    holder has it, None when the platform offers no lock primitive."""
+    try:
+        import fcntl  # Unix
+    except ImportError:
+        pass
+    else:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+    try:
+        import msvcrt  # Windows: lock the first byte of the file
+    except ImportError:
+        return None
+    try:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock_file(fh: Any) -> None:
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 class FileLock:
@@ -464,24 +973,21 @@ class FileLock:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         self._fh = open(self.path, "a+", encoding="utf-8")
         self.acquired = False
-        try:
-            import fcntl  # Unix only
-        except ImportError:
-            # No fcntl available (e.g. Windows) — proceed without lock.
-            return self
         deadline = time.time() + self.timeout_s
         try:
             while True:
-                try:
-                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = _try_lock_file(self._fh)
+                if locked is None:
+                    # No lock primitive at all — proceed without lock.
+                    return self
+                if locked:
                     self.acquired = True
                     return self
-                except BlockingIOError:
-                    if time.time() > deadline:
-                        raise TimeoutError(
-                            f"could not acquire {self.path} within {self.timeout_s}s"
-                        )
-                    time.sleep(0.05)
+                if time.time() > deadline:
+                    raise TimeoutError(
+                        f"could not acquire {self.path} within {self.timeout_s}s"
+                    )
+                time.sleep(0.05)
         except BaseException:
             # __exit__ is not called when __enter__ raises — close the fh
             # we just opened so it doesn't leak.
@@ -493,8 +999,8 @@ class FileLock:
 
     def __exit__(self, exc_type, exc, tb):
         try:
-            import fcntl
-            fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            if self.acquired:
+                _unlock_file(self._fh)
         except Exception:
             pass
         try:
@@ -582,11 +1088,15 @@ def update_session_state(global_state: Dict[str, Any], key: str, session_state: 
 def sweep_stale_session_locks(state: Dict[str, Any], cutoff: datetime) -> None:
     live = {k[:16] for k in state if isinstance(k, str)}
     try:
-        locks = list(STATE_DIR.glob("langfuse_state.*.lock"))
+        locks = [
+            (lock, suffix)
+            for suffix in (".lock", ".session_end", ".session_end_claim")
+            for lock in STATE_DIR.glob(f"langfuse_state.*{suffix}")
+        ]
     except OSError:
         return
-    for lock in locks:
-        stem = lock.name[len("langfuse_state."):-len(".lock")]
+    for lock, suffix in locks:
+        stem = lock.name[len("langfuse_state."):-len(suffix)]
         if len(stem) != 16 or stem in live:
             continue
         try:
@@ -615,9 +1125,16 @@ def save_hook_state(state: Dict[str, Any]) -> None:
                 del state[k]
         sweep_stale_session_locks(state, cutoff)
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, STATE_FILE)
+        # One tmp file per writer: where no lock primitive exists, a shared
+        # name lets one writer truncate another's file before os.replace.
+        tmp = STATE_FILE.with_name(f"{STATE_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, STATE_FILE)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
     except Exception as e:
         debug(f"save_hook_state failed: {e}")
 
@@ -858,9 +1375,15 @@ def is_tool_result(row: Dict[str, Any]) -> bool:
 
 
 # ----------------- Incremental transcript reading -----------------
-def read_new_jsonl(transcript_path: Path, session_state: SessionState) -> Tuple[List[Dict[str, Any]], SessionState]:
+def read_new_jsonl(
+    transcript_path: Path,
+    session_state: SessionState,
+    end: Optional[Callable[[], Optional[int]]] = None,
+) -> Tuple[List[Dict[str, Any]], SessionState]:
     """
-    Reads only new bytes since session_state.offset. Keeps session_state.buffer for partial last line.
+    Reads only new bytes since session_state.offset, up to the byte end()
+    returns when given (asked right before the read; None means to EOF).
+    Keeps session_state.buffer for partial last line.
     Returns parsed JSON lines and updated state.
     """
     if not transcript_path.exists():
@@ -886,7 +1409,8 @@ def read_new_jsonl(transcript_path: Path, session_state: SessionState) -> Tuple[
             session_state.turn_progress = {}
         with open(transcript_path, "rb") as f:
             f.seek(session_state.offset)
-            chunk = f.read()
+            limit = end() if end is not None else None
+            chunk = f.read() if limit is None else f.read(max(0, limit - session_state.offset))
             new_offset = f.tell()
     except Exception as e:
         debug(f"read_new_jsonl failed: {e}")
@@ -1562,8 +2086,9 @@ def get_new_turns_from_transcript(
     *,
     flush_deferred_agent_turns: bool = False,
     session_id: Optional[str] = None,
+    transcript_end: Optional[Callable[[], Optional[int]]] = None,
 ) -> Tuple[List[Turn], SessionState]:
-    rows, session_state = read_new_jsonl(transcript_path, session_state)
+    rows, session_state = read_new_jsonl(transcript_path, session_state, transcript_end)
     task_id_to_tool_use_id = get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id)
 
     if session_id and rows:
@@ -1895,9 +2420,7 @@ def _build_forced_trace_context(trace_id_hex: str,
         trace_id = int(trace_id_hex, 16)
         if trace_id == 0:
             return None
-        span_id = int(parent_span_id_hex, 16) if parent_span_id_hex else 0
-        while span_id == 0:
-            span_id = random.getrandbits(64)
+        span_id = int(parent_span_id_hex, 16) if parent_span_id_hex else phantom_span_id(trace_id_hex)
         parent_span_context = otel_trace_api.SpanContext(
             trace_id=trace_id,
             span_id=span_id,
@@ -1910,6 +2433,14 @@ def _build_forced_trace_context(trace_id_hex: str,
     except Exception as e:
         debug(f"forced trace context for {trace_id_hex!r} failed: {e}")
         return None
+
+def _span_context_hex(span: Any) -> Tuple[Optional[str], Optional[str]]:
+    """(trace_id, span_id) of a span as hex, or (None, None) if unavailable."""
+    try:
+        ctx = span.get_span_context()
+        return f"{ctx.trace_id:032x}", f"{ctx.span_id:016x}"
+    except Exception:
+        return None, None
 
 def _start_root_otel_span(langfuse: Langfuse, name: str, start_ns: Optional[int],
                           forced_trace_id: Optional[str],
@@ -1949,14 +2480,30 @@ def _start_backdated(langfuse: Langfuse, *, name: str, as_type: str,
         raise RuntimeError(
             f"Langfuse SDK {sdk_version} is missing _otel_tracer or "
             f"_create_observation_from_otel_span. This hook targets SDK 4.x; "
-            f"pin with `pip install \"langfuse>=4.7,<5\"` or update the hook script."
+            f"pin with `pip install \"langfuse==4.18.0\"` or update the hook script."
         )
     start_ns = to_otel_nanoseconds(start_time)
     if parent_otel_span is not None:
-        with otel_trace_api.use_span(parent_otel_span, end_on_exit=False):
-            otel_span = langfuse._otel_tracer.start_span(name=name, start_time=start_ns)
+        trace_id_hex, parent_span_id_hex = _span_context_hex(parent_otel_span)
     else:
-        otel_span = _start_root_otel_span(langfuse, name, start_ns, forced_trace_id, forced_parent_span_id)
+        trace_id_hex = forced_trace_id
+        parent_span_id_hex = forced_parent_span_id or (
+            f"{phantom_span_id(forced_trace_id):016x}" if forced_trace_id else None
+        )
+    seed = build_span_seed(
+        trace_id_hex=trace_id_hex,
+        parent_span_id_hex=parent_span_id_hex,
+        name=name,
+        as_type=as_type,
+        start_ns=start_ns,
+        obs_kwargs=obs_kwargs,
+    )
+    with seeded_span_id(seed):
+        if parent_otel_span is not None:
+            with otel_trace_api.use_span(parent_otel_span, end_on_exit=False):
+                otel_span = langfuse._otel_tracer.start_span(name=name, start_time=start_ns)
+        else:
+            otel_span = _start_root_otel_span(langfuse, name, start_ns, forced_trace_id, forced_parent_span_id)
     if as_root:
         # SDK/server contract: spans under a synthetic trace-id carrier have a
         # parentSpanId that never exports, so the server only treats them as
@@ -2050,12 +2597,12 @@ def get_trace_tags(
 # ---- Generation payloads ----
 def build_generation_input(
     assistant_index: int,
-    user_text: str,
+    user_content: Any,
     previous_tool_results: List[Dict[str, Any]],
     ready_async_tool_results: List[Dict[str, Any]],
 ) -> Any:
     if assistant_index == 0:
-        return {"role": "user", "content": user_text}
+        return {"role": "user", "content": user_content}
     # Both feed the next generation's context: results from the previous tool
     # batch AND async agent results that became ready since.
     tool_results = list(previous_tool_results)
@@ -2613,7 +3160,7 @@ def update_pending_subagent_display_start_after_launch_response(
 def build_generation_kwargs(
     assistant_index: int,
     assistant_message: Dict[str, Any],
-    user_text: str,
+    user_content: Any,
     previous_tool_results: List[Dict[str, Any]],
     ready_async_tool_results: List[Dict[str, Any]],
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -2628,7 +3175,7 @@ def build_generation_kwargs(
         model=get_model(assistant_message),
         input=build_generation_input(
             assistant_index,
-            user_text,
+            user_content,
             previous_tool_results,
             ready_async_tool_results,
         ),
@@ -2679,21 +3226,20 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
     only gates which spans are actually created. Without a cursor everything
     is emitted (one-shot behavior).
 
-    With history_prefix set, each generation input is the conversation up to
-    that point: the prefix, this turn's user message, and the earlier steps
-    of this turn. Callers pass None when the history is not available,
-    and the inputs then keep the delta form.
+    With CAPTURE_HISTORY on and history_prefix set, each generation input is
+    the conversation up to that point: the prefix, this turn's user message,
+    and the earlier steps of this turn. Callers pass None when the history is
+    not available. Otherwise the inputs keep the delta form: only the messages
+    since the previous generation.
     """
     cursor = cursor if cursor is not None else fresh_cursor()
-    user_text, _ = truncate_text(extract_text_from_content(get_content_from_row(turn.user_msg)))
+    # Same shape as in build_turn_history_messages, so this turn sees its
+    # own images the way later turns see them in the history.
+    user_content = build_user_history_content(turn.user_msg)
     history_messages: Optional[List[Dict[str, Any]]] = None
-    if history_prefix is not None:
+    if CAPTURE_HISTORY and history_prefix is not None:
         history_messages = list(history_prefix)
-        # Same shape as in build_turn_history_messages, so this turn sees its
-        # own images the way later turns see them in the history.
-        history_messages.append(
-            {"role": "user", "content": build_user_history_content(turn.user_msg)}
-        )
+        history_messages.append({"role": "user", "content": user_content})
     previous_timestamp = start_timestamp
     previous_tool_results: List[Dict[str, Any]] = []
     pending_async_tool_results: List[Dict[str, Any]] = []
@@ -2742,7 +3288,7 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
         generation_kwargs, tool_uses = build_generation_kwargs(
             assistant_index,
             assistant_message,
-            user_text,
+            user_content,
             previous_tool_results,
             ready_async_tool_results,
         )
@@ -2967,7 +3513,8 @@ def emit_subagent_observations(langfuse: Langfuse, parent_otel_span: Any,
             subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
             history_prefix=list(subagent_history),
         )
-        subagent_history.extend(build_turn_history_messages(turn))
+        if CAPTURE_HISTORY:
+            subagent_history.extend(build_turn_history_messages(turn))
         latest_end_timestamp = _get_latest_timestamp(latest_end_timestamp, latest_turn_timestamp)
         if latest_turn_timestamp is not None:
             previous_start_timestamp = latest_turn_timestamp
@@ -3108,7 +3655,7 @@ def remote_parent(langfuse: Langfuse, session_id: str, user_row_uuid: Any,
             trace_id = langfuse.create_trace_id(seed=f"{session_id}:{user_row_uuid}")
         parent_context = otel_trace_api.SpanContext(
             trace_id=int(trace_id, 16),
-            span_id=int(root_span_id, 16) if root_span_id else (random.getrandbits(64) or 1),
+            span_id=int(root_span_id, 16) if root_span_id else phantom_span_id(trace_id),
             trace_flags=otel_trace_api.TraceFlags(0x01),  # sampled
             is_remote=False,
         )
@@ -3137,7 +3684,8 @@ def open_turn_root_span(langfuse: Langfuse, session_id: str, turn_num: int, turn
     """
     _, user_text_meta = truncate_text(extract_text_from_content(get_content_from_row(turn.user_msg)))
     # The root keeps this turn's question only, so the trace list stays
-    # scannable; the conversation history lives on the LLM call inputs.
+    # scannable; with CC_LANGFUSE_CAPTURE_HISTORY=true, the conversation
+    # history lives on the LLM call inputs.
     root_input = {"role": "user", "content": build_user_history_content(turn.user_msg)}
     trace_metadata = build_trace_metadata(session_id, turn_num, turn, transcript_path, user_text_meta)
     if parent_context is not None:
@@ -3414,68 +3962,180 @@ def emit_new_turns_from_transcript(
     transcript_path: Path,
     *,
     flush_deferred_agent_turns: bool = False,
+    commit_gate: Optional[Callable[[], bool]] = None,
+    lock_timeout_s: Optional[float] = None,
 ) -> int:
+    """Emit the transcript's new turns; returns how many turns were emitted.
+
+    commit_gate runs after emission, under the session lock. If it returns
+    False (export not confirmed) the session state is NOT saved: the next
+    firing re-reads the same rows and re-emits them, which is idempotent
+    because span ids are deterministic.
+    """
     key = get_session_state_key(session_id, str(transcript_path))
+    session_end_marker = get_session_end_marker_path(key)
+    session_end_claim = get_session_end_claim_path(key)
 
-    with FileLock(get_session_lock_path(key)):
-        with FileLock(LOCK_FILE):
-            state = load_hook_state()
-        session_state = get_session_state(state, key)
+    if lock_timeout_s is None:
+        # SessionEnd runs under a short budget (1.5 s by default), and an async
+        # Stop of this session may still hold the session lock: it waits only
+        # briefly, and the run holding the lock performs the final flush.
+        lock_timeout_s = SESSION_END_LOCK_TIMEOUT_S if flush_deferred_agent_turns else 2.0
+    session_lock = FileLock(get_session_lock_path(key), timeout_s=lock_timeout_s)
+    if flush_deferred_agent_turns:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        publish_session_end_request(session_end_marker, transcript_path.stat().st_size)
 
-        subagent_transcripts_by_tool_use_id = get_subagent_transcripts_by_tool_use_id(transcript_path)
-        if subagent_transcripts_by_tool_use_id:
-            debug(f"Discovered {len(subagent_transcripts_by_tool_use_id)} subagent transcript(s)")
+    unconfirmed = False
 
-        workflow_agent_transcripts_by_run_id = WorkflowAgentTranscriptsByRunId(transcript_path)
+    def gate() -> bool:
+        """Ask the commit gate, and remember a refusal: this process then stops
+        its passes, because each one would send the same turns again."""
+        nonlocal unconfirmed
+        unconfirmed = commit_gate is not None and not commit_gate()
+        return not unconfirmed
 
-        turns, session_state = get_new_turns_from_transcript(
-            transcript_path,
-            session_state,
-            subagent_transcripts_by_tool_use_id,
-            flush_deferred_agent_turns=flush_deferred_agent_turns,
-            session_id=session_id,
-        )
+    # A SessionEnd request is served by whichever run holds the session lock
+    # first after it is published (SessionEnd itself, a Stop that was
+    # running, or a later run): that run claims it, flushes the ended session
+    # up to the transcript size it recorded, and only then removes the claim.
+    # While a request is published or claimed, passes stop their reads at its
+    # size; rows past it belong to a resumed session. Only the lock holder
+    # claims or removes a request, and SessionEnd only ever publishes a new
+    # file in one step, so a request published during a flush is neither
+    # deleted nor able to change that flush's bound.
 
-        # One full-file pass per firing serves every turn emitted below.
-        session_history = None
-        if turns or session_state.open_turn:
-            session_history = build_session_history(
-                transcript_path,
-                get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
+    def requested_end() -> Optional[int]:
+        """The smallest size an open SessionEnd request recorded, if any.
+
+        Asked right before each transcript read, so a request that arrives
+        while a pass runs still bounds that pass's read."""
+        sizes = [
+            request[1]
+            for request in (
+                read_session_end_request(session_end_claim),
+                read_session_end_request(session_end_marker),
             )
+            if request is not None
+        ]
+        return min(sizes) if sizes else None
 
-        emitted = 0
-        if turns:
-            turns_to_emit = get_turns_to_emit(
-                turns,
-                session_state,
-                flush_deferred_agent_turns=flush_deferred_agent_turns,
-            )
-            emitted = emit_and_close_ready_turns(
+    def serve_session_end_requests() -> int:
+        """Serve every open request, oldest first, each up to its own size."""
+        served = 0
+        while not unconfirmed:
+            if not session_end_claim.exists():
+                try:
+                    # Take the published request; one published from now on
+                    # is a new file and waits for the next turn of this loop.
+                    os.replace(session_end_marker, session_end_claim)
+                except FileNotFoundError:
+                    return served
+            request = read_session_end_request(session_end_claim)
+            if request is None:
+                session_end_claim.unlink(missing_ok=True)
+                continue
+            end = request[1]
+            debug(f"Serving the SessionEnd request of this session (up to byte {end})")
+            served += _emit_new_turns_under_session_lock(
                 langfuse,
+                config,
                 session_id,
                 transcript_path,
-                turns_to_emit,
-                session_state,
-                user_id=config.user_id,
-                subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
-                trace_seed=config.trace_seed,
-                parent_context=config.parent_context,
-                workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
-                session_history=session_history,
+                key,
+                flush_deferred_agent_turns=True,
+                transcript_end=lambda: end,
+                commit_gate=gate,
             )
+            if unconfirmed:
+                break
+            # Removed only after the flush: if it failed, the next run retries.
+            session_end_claim.unlink(missing_ok=True)
+        return served
 
-        session_state.turn_count += emitted
+    with session_lock:
+        # A request left open by an earlier run (its holder stalled or died,
+        # or SessionEnd was cut short) is served before this run reads
+        # anything past it. For SessionEnd this is its own request, unless
+        # the run that held the lock already served it.
+        emitted = serve_session_end_requests()
+        if flush_deferred_agent_turns or unconfirmed:
+            return emitted
+        try:
+            emitted += _emit_new_turns_under_session_lock(
+                langfuse,
+                config,
+                session_id,
+                transcript_path,
+                key,
+                flush_deferred_agent_turns=False,
+                transcript_end=requested_end,
+                commit_gate=gate,
+            )
+        finally:
+            # Also when the pass above failed: a SessionEnd that asked while
+            # this run held the lock is served here. One that asks after this
+            # check is served by SessionEnd itself once the lock is free, or,
+            # if SessionEnd has given up by then, by the next run.
+            emitted += serve_session_end_requests()
 
-        # The still-open trailing turn ships once its async activity is
-        # provably resolved (agent-less turns: at their own Stop); until
-        # then its rows keep being held and nothing is emitted.
-        emit_ready_observations_of_open_turn(
+    return emitted
+
+
+def _emit_new_turns_under_session_lock(
+    langfuse: Langfuse,
+    config: LangfuseConfig,
+    session_id: str,
+    transcript_path: Path,
+    key: str,
+    *,
+    flush_deferred_agent_turns: bool,
+    transcript_end: Optional[Callable[[], Optional[int]]] = None,
+    commit_gate: Optional[Callable[[], bool]] = None,
+) -> int:
+    # A pass that follows a failed one reads the same state again: the same
+    # observations must get the same span ids.
+    _SPAN_SEED_OCCURRENCES.clear()
+    with FileLock(LOCK_FILE):
+        state = load_hook_state()
+    session_state = get_session_state(state, key)
+
+    subagent_transcripts_by_tool_use_id = get_subagent_transcripts_by_tool_use_id(transcript_path)
+    if subagent_transcripts_by_tool_use_id:
+        debug(f"Discovered {len(subagent_transcripts_by_tool_use_id)} subagent transcript(s)")
+
+    workflow_agent_transcripts_by_run_id = WorkflowAgentTranscriptsByRunId(transcript_path)
+
+    turns, session_state = get_new_turns_from_transcript(
+        transcript_path,
+        session_state,
+        subagent_transcripts_by_tool_use_id,
+        flush_deferred_agent_turns=flush_deferred_agent_turns,
+        session_id=session_id,
+        transcript_end=transcript_end,
+    )
+
+    # One full-file pass per firing serves every turn emitted below.
+    session_history = None
+    if CAPTURE_HISTORY and (turns or session_state.open_turn):
+        session_history = build_session_history(
+            transcript_path,
+            get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
+        )
+
+    emitted = 0
+    if turns:
+        turns_to_emit = get_turns_to_emit(
+            turns,
+            session_state,
+            flush_deferred_agent_turns=flush_deferred_agent_turns,
+        )
+        emitted = emit_and_close_ready_turns(
             langfuse,
             session_id,
             transcript_path,
+            turns_to_emit,
             session_state,
-            get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
             user_id=config.user_id,
             subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
             trace_seed=config.trace_seed,
@@ -3484,13 +4144,38 @@ def emit_new_turns_from_transcript(
             session_history=session_history,
         )
 
-        # Known limitation (accepted, like the crash-between-emit-and-save
-        # duplicate window): progress is persisted before the SDK flush in
-        # main(); a dropped flush leaves emitted_keys pointing at spans that
-        # never reached the server.
-        with FileLock(LOCK_FILE):
-            state = load_hook_state()
-            save_session_state(state, key, session_state)
+    session_state.turn_count += emitted
+
+    # The still-open trailing turn ships once its async activity is
+    # provably resolved (agent-less turns: at their own Stop); until
+    # then its rows keep being held and nothing is emitted.
+    emit_ready_observations_of_open_turn(
+        langfuse,
+        session_id,
+        transcript_path,
+        session_state,
+        get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
+        user_id=config.user_id,
+        subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+        trace_seed=config.trace_seed,
+        parent_context=config.parent_context,
+        workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
+        session_history=session_history,
+    )
+
+    # Commit only what provably reached Langfuse. Persisting progress
+    # before the flush lost every span of a dropped flush for good
+    # (langfuse/Claude-Observability-Plugin#103).
+    if commit_gate is not None and not commit_gate():
+        info(
+            f"Langfuse export not confirmed; state not advanced, {emitted} turn(s) "
+            f"will be re-emitted next firing (session={session_id})"
+        )
+        return emitted
+
+    with FileLock(LOCK_FILE):
+        state = load_hook_state()
+        save_session_state(state, key, session_state)
 
     return emitted
 
@@ -3516,7 +4201,7 @@ def flush_and_shutdown_langfuse_client(langfuse: Optional[Langfuse]) -> None:
 
 
 # ----------------- Main -----------------
-def main() -> int:
+def main(payload: Optional[Dict[str, Any]] = None) -> int:
     start = time.time()
     debug("Hook started")
 
@@ -3530,17 +4215,25 @@ def main() -> int:
         log_missing_langfuse_config()
         return 0
 
-    payload = read_hook_payload()
+    if payload is None:
+        payload = read_hook_payload()
     hook_context = get_session_id_and_transcript_path(payload)
     if hook_context is None:
         return 0
 
     session_id, transcript_path = hook_context
     flush_deferred_agent_turns = is_session_end_hook_payload(payload)
+    is_detached_worker = os.environ.get(DETACHED_WORKER_ENV) == "1"
 
     langfuse = create_langfuse_client(config)
     if langfuse is None:
         return 0
+
+    commit = {"confirmed": None}
+
+    def commit_gate() -> bool:
+        commit["confirmed"] = confirm_export(langfuse)
+        return commit["confirmed"]
 
     try:
         emitted = emit_new_turns_from_transcript(
@@ -3549,10 +4242,18 @@ def main() -> int:
             session_id,
             transcript_path,
             flush_deferred_agent_turns=flush_deferred_agent_turns,
+            commit_gate=commit_gate,
+            # The worker waits out an in-flight Stop firing of the same session
+            # instead of skipping the session's final emission.
+            lock_timeout_s=FLUSH_TIMEOUT_S + 30.0 if is_detached_worker else None,
         )
 
         dur = time.time() - start
-        info(f"Processed {emitted} turns in {dur:.2f}s (session={session_id})")
+        status = {None: "nothing to export", True: "export confirmed"}.get(
+            commit["confirmed"], "export NOT confirmed, will retry")
+        if not EXPORT_LEDGER.available:
+            status += " (export failures not observable)"
+        info(f"Processed {emitted} turns in {dur:.2f}s, {status} (session={session_id})")
         return 0
 
     except TimeoutError as e:
@@ -3567,4 +4268,4 @@ def main() -> int:
         flush_and_shutdown_langfuse_client(langfuse)
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(_payload))

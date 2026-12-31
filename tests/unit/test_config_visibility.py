@@ -12,6 +12,8 @@ KEY_NAMES = [
     "LANGFUSE_SECRET_KEY",
     "CC_LANGFUSE_PUBLIC_KEY",
     "CC_LANGFUSE_SECRET_KEY",
+    "LANGFUSE_BASE_URL",
+    "CC_LANGFUSE_BASE_URL",
 ]
 
 IDENTITY_NOTE_MARKER = "loaded under plugin identity"
@@ -43,6 +45,7 @@ def test_partial_keys_name_only_the_missing_one(
     hook_module: Any, clean_key_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "https://langfuse.example.com")
 
     hook_module.log_missing_langfuse_config()
 
@@ -122,6 +125,8 @@ def test_client_creation_failure_is_logged(hook_module: Any, monkeypatch: pytest
             raise RuntimeError("boom")
 
     monkeypatch.setattr(hook_module, "Langfuse", ExplodingLangfuse)
+    # Redaction is covered in test_redaction_wiring.py; isolate the SDK failure here.
+    monkeypatch.setattr(hook_module, "REDACT_SECRETS", False)
     config = hook_module.LangfuseConfig(public_key="pk", secret_key="sk", host="h", user_id=None)
 
     assert hook_module.create_langfuse_client(config) is None

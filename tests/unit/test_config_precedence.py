@@ -2,6 +2,7 @@
 and they beat them as a source tier — a wizard value under one spelling must
 not shadow a repo env var under the other (LANGFUSE_X vs CC_LANGFUSE_X)."""
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,10 @@ def test_neither_set_yields_empty_string(hook_module: Any, monkeypatch):
     assert hook_module._opt("LANGFUSE_PUBLIC_KEY") == ""
 
 
+def test_the_history_is_off_by_default(hook_module: Any):
+    assert hook_module.CAPTURE_HISTORY is False
+
+
 # ----------------- source tier beats spelling -----------------
 
 def test_repo_cc_alias_beats_wizard_value(hook_module: Any, monkeypatch):
@@ -70,6 +75,7 @@ def test_repo_cc_alias_beats_wizard_value(hook_module: Any, monkeypatch):
     monkeypatch.setenv("CC_LANGFUSE_PUBLIC_KEY", "pk-lf-repo")
     monkeypatch.setenv("CC_LANGFUSE_SECRET_KEY", "sk-repo")
     monkeypatch.setenv("LANGFUSE_USER_ID", "user-repo")
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "https://langfuse.example.com")
 
     config = hook_module.get_langfuse_config()
 
@@ -131,6 +137,7 @@ def test_torn_key_pair_warns_mixed_source(hook_module: Any, monkeypatch):
     # The most dangerous mix: the two keys themselves from different sources.
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-repo")
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_LANGFUSE_SECRET_KEY", "sk-machine")
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "https://langfuse.example.com")
 
     config = hook_module.get_langfuse_config()
 
@@ -138,7 +145,7 @@ def test_torn_key_pair_warns_mixed_source(hook_module: Any, monkeypatch):
     log = _read_log(hook_module)
     assert "mixed-source" in log
     assert "secret_key from wizard" in log
-    assert "base_url from default" in log
+    assert "base_url from env" in log
 
 
 def test_wizard_keys_with_env_host_warn_mixed_source(hook_module: Any, monkeypatch):
@@ -168,19 +175,26 @@ def test_single_source_config_does_not_warn(hook_module: Any, monkeypatch):
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-repo")
     monkeypatch.setenv("LANGFUSE_BASE_URL", "https://langfuse.example.com")
 
-    assert hook_module.get_langfuse_config() is not None
-    assert "mixed-source" not in _read_log(hook_module)
-
-
-def test_env_keys_with_code_default_host_do_not_warn(hook_module: Any, monkeypatch):
-    # No wizard value anywhere: falling back to the built-in default is not
-    # a mixed config, it is the documented single-source setup.
-    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-repo")
-    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-repo")
-
     config = hook_module.get_langfuse_config()
 
     assert config is not None
-    assert config.host == "https://cloud.langfuse.com"
     assert config.user_id is None
     assert "mixed-source" not in _read_log(hook_module)
+
+
+def test_without_a_base_url_nothing_is_sent(hook_module: Any, monkeypatch):
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-repo")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-repo")
+
+    assert hook_module.get_langfuse_config() is None
+    assert hook_module.main() == 0
+    assert "missing LANGFUSE_BASE_URL (" in _read_log(hook_module)
+
+
+def test_no_shipped_file_has_a_default_host():
+    root = Path(__file__).resolve().parents[2]
+    options = json.loads((root / ".claude-plugin" / "plugin.json").read_text())["userConfig"]
+
+    assert "default" not in options["LANGFUSE_BASE_URL"]
+    for name in ("hooks/langfuse_hook.py", "scripts/backfill_missing_turns.py"):
+        assert "cloud.langfuse.com" not in (root / name).read_text(encoding="utf-8")

@@ -23,8 +23,7 @@
     "LANGFUSE_BASE_URL": {
       "type": "string",
       "title": "Langfuse Base URL",
-      "description": "Langfuse host. Use https://us.cloud.langfuse.com for US, https://cloud.langfuse.com for EU, or your self-hosted URL.",
-      "default": "https://cloud.langfuse.com"
+      "description": "Langfuse host. Use https://us.cloud.langfuse.com for US, https://cloud.langfuse.com for EU, or your self-hosted URL. The plugin sends nothing until a host is set, here or in the environment."
     },
     "LANGFUSE_USER_ID": {
       "type": "string",
@@ -59,6 +58,18 @@
       "type": "boolean",
       "title": "Capture images",
       "description": "Upload images to Langfuse and show them in the trace. This includes pasted images and screenshots from tool results. Your Langfuse deployment must support media upload. Set to false to show short text markers instead.",
+      "default": true
+    },
+    "CC_LANGFUSE_CAPTURE_HISTORY": {
+      "type": "boolean",
+      "title": "Capture conversation history",
+      "description": "Repeat the whole conversation so far in the input of each LLM call. Off, each LLM call shows only the messages since the previous call. A long session then sends tens of times less data.",
+      "default": false
+    },
+    "CC_LANGFUSE_REDACT_SECRETS": {
+      "type": "boolean",
+      "title": "Redact secrets",
+      "description": "Replace credentials (API keys, tokens, private keys, passwords and connection-string passwords) with [REDACTED:<rule>] before traces leave your machine. Set to false only for a private Langfuse project.",
       "default": true
     },
     "CC_LANGFUSE_STATE_DIR": {

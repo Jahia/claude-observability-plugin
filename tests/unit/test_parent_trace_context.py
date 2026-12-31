@@ -101,6 +101,7 @@ class TestConfigPrecedence:
     def credentials(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
         monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
+        monkeypatch.setenv("LANGFUSE_BASE_URL", "https://langfuse.example.com")
         for name in (
             "CC_LANGFUSE_TRACEPARENT",
             "CC_LANGFUSE_PARENT_TRACE_ID",
