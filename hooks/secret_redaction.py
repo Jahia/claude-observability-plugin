@@ -160,10 +160,14 @@ _STRONG_NAME = re.compile(_SECRET_KEY_NAMES, re.IGNORECASE)
 _BARE_VALUE = re.compile(r"[^\s\"'\\,;)}\]]{8,}")
 _QUOTE_RUN = re.compile(r"(?<!\\)(?:(\\*)([\"'])|(\\+)[nr])|\n")
 _MIN_VALUE = 8
+_RANDOM_WORD = re.compile(r"(?=.*\d).{16,}")
+# A token can have no digit. A call or an error name mixes its cases too, but has `(` or ends with `:`.
+_RANDOM_QUOTED_WORD = re.compile(_RANDOM_WORD.pattern + r"|(?=.*[a-z][A-Z]|(?:[a-z]+|[A-Z]+)\W?$)[^()]{15,}[^():]")
 # The start of a bare value is enough to tell source code from a secret.
 _MAX_JUDGED = 512
 # What follows a quote that ends a JSON string.
 _SPACE = r"(?:\s|\\+[nrt])*"
+_BLANK = re.compile(_SPACE)
 _STRING_END = re.compile(
     _SPACE + r"(?:$|(?:[}\]]" + _SPACE + r")+(?:$|,|\\*\")|[,:]" + _SPACE + r"\\*\")"
 )
@@ -177,7 +181,7 @@ def _value_end(text: str, start: int, opening: str) -> int:
     """
     depth, quote = len(opening) - 1, opening[-1]
     line_end = None
-    for run in _QUOTE_RUN.finditer(text, start):
+    for run in _QUOTE_RUN.finditer(text, _BLANK.match(text, start).end()):
         if run.group(2) is None:
             # A line break inside the outer string, or a real one.
             if run.group(3) is None or len(run.group(3)) * 2 == depth + 1:
@@ -210,10 +214,11 @@ def _is_code(text: str, match: "re.Match[str]", value: str, start: int, quoted: 
     if in_environment:
         return False
     if match.group("name")[:5].lower() == "token" and not _STRONG_NAME.search(name):
-        # Source code often names a variable `token`, so one of its words must look random.
-        # The first word after a quote needs no digit.
+        # Source code often names a variable `token`.
         words = [word for word in re.split(r"\s+|(?<!\\)\\+[nrt]", value) if word]
-        if not any(len(word) >= 16 and (quoted and word is words[0] or re.search(r"\d", word)) for word in words):
+        one_long_word = quoted and len(words) == 1 and len(words[0]) >= 16
+        random_word = _RANDOM_QUOTED_WORD if quoted else _RANDOM_WORD
+        if not one_long_word and not any(random_word.fullmatch(word) for word in words):
             return True
     if quoted:
         return False

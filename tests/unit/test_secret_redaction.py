@@ -321,6 +321,36 @@ def test_the_first_word_of_a_quoted_token_needs_no_digit(text: str, depth: int) 
 
 
 @pytest.mark.parametrize("depth", [0, 1, 2])
+@pytest.mark.parametrize("secret", [
+    j("AbCdEfGhIj", "KlMnOpQrSt"), j("qzkvwxjrtp", "mnbhgdfslc"), j("QZKVWXJRTP", "MNBHGDFSLC"),
+])
+@pytest.mark.parametrize("value", ["{} expired", "Token {}", "is {}; echo"])
+def test_each_word_of_a_quoted_token_needs_no_digit(value: str, secret: str, depth: int) -> None:
+    text = f'token="{value.format(secret)}"'
+    for _ in range(depth):
+        text = json.dumps(text)
+    assert_clean(sr.redact_attribute_value(text)[0], secret)
+
+
+def test_a_quoted_token_of_one_word_needs_no_random_look() -> None:
+    secret = j("qzkvwxjr", "-tpmnbhgd")
+    assert_clean(sr.redact_text(f'token: "{secret}"')[0], secret)
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+@pytest.mark.parametrize("name", ["token", "password", "DB_PASSWORD"])
+@pytest.mark.parametrize("lead", ["\n", "\r\n", "\n\n  "])
+def test_a_line_break_after_a_quote_that_never_closes_is_skipped(lead: str, name: str, depth: int) -> None:
+    secret = j("q7ZrT9wX", "kL2mP4sV")
+    text = f'{name}="{lead}{secret}\nthe next line'
+    for _ in range(depth):
+        text = json.dumps(text)
+    redacted, _ = sr.redact_attribute_value(text)
+    assert_clean(redacted, secret)
+    assert "the next line" in redacted
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
 @pytest.mark.parametrize("quote, other", [('"', "'"), ("'", '"')])
 def test_each_combination_of_a_quoted_value_is_redacted(quote: str, other: str, depth: int) -> None:
     first, second = j("q7ZrT9wX", "kL2mP4sV"), j("h5GtY6uJ", "1iKo9pLz")
@@ -372,6 +402,13 @@ def test_a_url_password_without_a_user_is_redacted() -> None:
     "const dbPassword = process.env.DB_PASSWORD",
     "validatePassword = function(password)",
     "ssh://git@github.com/org/repo.git",
+    'token: "authentication_service failed to start"',
+    'token: "NotImplementedError: the parser stopped"',
+    'token: "Internationalization is not supported"',
+    'token: "missing authentication_header"',
+    'log.warn("Invalid token: "+authenticationException.getMessage(), authenticationException);',
+    'url = "/x?a=1&token=" + encodeURIComponent(value) + "&b=2"',
+    'password="\n',
 ])
 def test_a_name_or_a_value_that_is_no_credential_is_kept(text: str) -> None:
     assert sr.redact_text(text) == (text, Counter())
