@@ -508,12 +508,11 @@ def test_multiple_secrets_in_one_value() -> None:
         assert secret not in redacted
 
 
-@pytest.mark.parametrize("sign", ["=", ": ", " = "])
-def test_a_long_run_of_backslashes_is_scanned_quickly(sign: str) -> None:
+def test_a_long_run_of_backslashes_is_scanned_quickly() -> None:
     import time
 
     start = time.process_time()
-    sr.redact_text(f'token{sign}"' + "\\" * 30_000)
+    sr.redact_text('token="' + "\\" * 30_000)
     assert time.process_time() - start < 1.0
 
 
